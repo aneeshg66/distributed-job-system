@@ -1,6 +1,24 @@
-version: "3.9"
+volumes:
+  postgres_data:
+  prometheus_data:
+  grafana_data:
+  redis_data:
 
 services:
+  redis:
+    image: redis:7-alpine
+    container_name: djs-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
   postgres:
     image: postgres:15
     container_name: djs-postgres
@@ -8,26 +26,85 @@ services:
       - .env
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ./db.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
     ports:
       - "5432:5432"
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
   manager:
-    build: ./manager
+    build:
+      context: .
+      dockerfile: manager/Dockerfile
     container_name: djs-manager
     env_file:
       - .env
+    environment:
+      DB_HOST: postgres
+      REDIS_URL: redis://redis:6379
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     ports:
       - "8000:8000"
+    healthcheck:
+      test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
   frontend:
     build: ./react-frontend
     container_name: djs-frontend
     depends_on:
-      - manager
+      manager:
+        condition: service_healthy
     ports:
       - "80:80"
 
-volumes:
-  postgres_data:
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.91.0
+    container_name: djs-otel-collector
+    volumes:
+      - ./otel/otel-collector-config.yml:/etc/otel-collector-config.yml
+    command: [ "--config=/etc/otel-collector-config.yml" ]
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+      - "8889:8889"
+
+  prometheus:
+    image: prom/prometheus:v2.47.0
+    container_name: djs-prometheus
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+    depends_on:
+      - manager
+      - otel-collector
+
+  grafana:
+    image: grafana/grafana:10.2.2
+    container_name: djs-grafana
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning
+      - ./grafana/dashboards:/var/lib/grafana/dashboards
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin123
+      - GF_USERS_ALLOW_SIGN_UP=false
+    depends_on:
+      - prometheus

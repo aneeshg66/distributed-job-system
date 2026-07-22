@@ -1,8 +1,11 @@
 # manager/main.py
-from fastapi import FastAPI, Depends, Header, HTTPException
+import asyncio
+from fastapi import FastAPI, Depends, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-import psycopg2
-from psycopg2.pool import ThreadedConnectionPool
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+import asyncpg
+import redis.asyncio as aioredis
 import subprocess
 import sys
 from pathlib import Path
@@ -11,13 +14,18 @@ from dotenv import load_dotenv
 import json
 import time
 import logging
+import secrets
+from collections import defaultdict
+from datetime import datetime, timezone
+from common.debug import _dbg
+from prometheus_fastapi_instrumentator import Instrumentator
+from prometheus_client import Counter, Gauge
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 
-# load .env as early as possible so os.getenv() returns values from .env
-ROOT = Path(__file__).resolve().parents[1]   # project root (two levels above manager/main.py)
+ROOT = Path(__file__).resolve().parents[1]
 dotenv_path = ROOT / ".env"
 load_dotenv(dotenv_path, override=True)
 
-# set up a small logger
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("manager")
 
@@ -29,114 +37,137 @@ ALLOW_SPAWN_WORKERS = os.getenv("ALLOW_SPAWN_WORKERS", "0" if ENV == "production
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "http://127.0.0.1:5173,http://localhost:5173").split(",") if o.strip()]
 DEBUG_LOG_PATH = os.getenv("DEBUG_LOG_PATH", "")
 
-NEXT_JOB_POLL_S = float(os.getenv("NEXT_JOB_POLL_S", "0.2"))
 NEXT_JOB_MAX_WAIT_MS = int(os.getenv("NEXT_JOB_MAX_WAIT_MS", "10000"))
 WORKER_STALE_S = int(os.getenv("WORKER_STALE_S", "10"))
 DB_POOL_MIN = int(os.getenv("DB_POOL_MIN", "1"))
 DB_POOL_MAX = int(os.getenv("DB_POOL_MAX", "10"))
 SYSTEM_PAUSED_KEY = "system_paused"
+RATE_LIMIT_WINDOW_S = int(os.getenv("RATE_LIMIT_WINDOW_S", "60"))
+RATE_LIMIT_MAX = int(os.getenv("RATE_LIMIT_MAX", "120"))
+REDIS_URL = os.getenv("REDIS_URL", "redis://127.0.0.1:6379")
+REDIS_STREAM = "djs:jobs"
+REDIS_GROUP = "djs-workers"
+RECONCILE_INTERVAL_S = int(os.getenv("RECONCILE_INTERVAL_S", "30"))
 
-_db_pool = None
+_pool = None
+_redis: aioredis.Redis | None = None
+_rate_limit_buckets = defaultdict(list)
 
-def _dbg(msg, data=None, hyp=None):
-    try:
-        if not DEBUG_LOG_PATH:
-            return
-        p = Path(DEBUG_LOG_PATH)
-        if not p.is_absolute():
-            p = Path(__file__).resolve().parents[1] / p
-        p.parent.mkdir(parents=True, exist_ok=True)
-        with open(p, "a") as f:
-            f.write(json.dumps({
-                "location":"manager/main.py",
-                "message":msg,
-                "data": data or {},
-                "timestamp": time.time()*1000,
-                "hypothesisId": hyp
-            }) + "\n")
-    except Exception:
-        pass
-
-app = FastAPI()
+app = FastAPI(title="Distributed Job Manager")
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS if CORS_ORIGINS else [],
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"] if ENV == "production" else ["*"],
     allow_headers=["*"],
+    max_age=600,
 )
+
+FastAPIInstrumentor().instrument_app(app)
+
+Instrumentator().instrument(app).expose(app)
+
+job_created_total = Counter("djs_jobs_created_total", "Total jobs created")
+job_completed_total = Counter("djs_jobs_completed_total", "Total jobs completed")
+worker_count = Gauge("djs_worker_count", "Current worker count", ["state"])
+
+
+class JobCreate(BaseModel):
+    total_steps: int = Field(..., gt=0, description="Total number of steps for the job")
+
+
+class AssignJob(BaseModel):
+    worker_id: int | None = Field(None, description="Identifier of the worker requesting a job")
+    wait_ms: int = Field(0, ge=0, description="Max milliseconds to wait for a pending job")
+
+
+class WorkerLogPayload(BaseModel):
+    worker_id: int | None = Field(None, description="Worker identifier")
+    level: str | None = Field("info", description="Log level")
+    message: str | None = Field(None, description="Log message")
+
+
+class HeartbeatPayload(BaseModel):
+    worker_id: int | None = Field(None, description="Worker identifier")
 
 
 @app.on_event("startup")
-def on_startup():
-    init_db_pool()
-    ensure_system_settings()
+async def on_startup():
+    global _pool, _redis
+    _db_params = {
+        "host": os.getenv("DB_HOST", "127.0.0.1"),
+        "port": int(os.getenv("DB_PORT", "5432")),
+        "database": os.getenv("DB_NAME", "job_system"),
+        "user": os.getenv("DB_USER", "postgres"),
+        "password": os.getenv("DB_PASSWORD", ""),
+        "min_size": DB_POOL_MIN,
+        "max_size": DB_POOL_MAX,
+    }
+    for attempt in range(5):
+        try:
+            _pool = await asyncpg.create_pool(**_db_params)
+            logger.info("DB pool initialized")
+            break
+        except Exception as e:
+            logger.error("DB pool init failed (attempt %d): %s", attempt + 1, e)
+            if attempt < 4:
+                await asyncio_sleep(1)
+    if _pool is None:
+        raise RuntimeError("Failed to initialize database pool")
+
+    await _ensure_system_settings()
     if REQUIRE_API_KEYS and (not ADMIN_API_KEY or not WORKER_API_KEY):
         raise RuntimeError("API keys required but not configured")
 
+    # Redis: connect and ensure consumer group exists
+    _redis = await aioredis.from_url(REDIS_URL, decode_responses=True)
+    try:
+        await _redis.xgroup_create(REDIS_STREAM, REDIS_GROUP, id="0", mkstream=True)
+        logger.info("Redis consumer group created")
+    except aioredis.ResponseError as e:
+        if "BUSYGROUP" in str(e):
+            logger.info("Redis consumer group already exists")
+        else:
+            raise
+
+    # Reconcile: push any pre-existing pending jobs into the stream
+    await _reconcile_pending_jobs()
+    # Background task: re-queue stranded pending jobs periodically
+    asyncio.create_task(_reconcile_loop())
+    logger.info("Redis job stream ready")
+
+
+def asyncio_sleep(seconds):
+    return asyncio.sleep(seconds)
+
 
 @app.on_event("shutdown")
-def on_shutdown():
-    close_db_pool()
-
-def _db_params():
-    return dict(
-        host=os.getenv("DB_HOST", "127.0.0.1"),
-        port=int(os.getenv("DB_PORT", "5432")),
-        database=os.getenv("DB_NAME", "job_system"),
-        user=os.getenv("DB_USER", "postgres"),
-        password=os.getenv("DB_PASSWORD", ""),
-        connect_timeout=5,
-    )
+async def on_shutdown():
+    global _pool, _redis
+    if _pool is not None:
+        await _pool.close()
+        _pool = None
+    if _redis is not None:
+        await _redis.aclose()
+        _redis = None
+    _rate_limit_buckets.clear()
 
 
-def init_db_pool():
-    global _db_pool
-    if _db_pool is not None:
-        return
+async def get_conn():
+    if _pool is not None:
+        return await _pool.acquire()
+    raise HTTPException(status_code=503, detail="Database unavailable")
+
+
+async def release_conn(conn):
+    if _pool is not None and conn is not None:
+        await _pool.release(conn)
+
+
+async def _ensure_system_settings():
+    conn = await get_conn()
     try:
-        _db_pool = ThreadedConnectionPool(DB_POOL_MIN, DB_POOL_MAX, **_db_params())
-        logger.info("DB pool initialized")
-    except Exception as e:
-        _db_pool = None
-        logger.error("DB pool init failed: %s", e)
-
-
-def close_db_pool():
-    global _db_pool
-    if _db_pool is not None:
-        _db_pool.closeall()
-        _db_pool = None
-
-
-def get_db(retries: int = 3, delay: float = 1.0):
-    """Return a psycopg2 connection (with retries)."""
-    last_exc = None
-    for attempt in range(retries):
-        try:
-            if _db_pool is not None:
-                return _db_pool.getconn()
-            return psycopg2.connect(**_db_params())
-        except Exception as e:
-            last_exc = e
-            time.sleep(delay)
-    raise last_exc
-
-
-def close_db(conn):
-    if conn is None:
-        return
-    if _db_pool is not None:
-        _db_pool.putconn(conn)
-    else:
-        close_db(conn)
-
-
-def ensure_system_settings():
-    conn = get_db()
-    try:
-        cur = conn.cursor()
-        cur.execute(
+        await conn.execute(
             """
             CREATE TABLE IF NOT EXISTS system_settings (
                 key TEXT PRIMARY KEY,
@@ -145,24 +176,22 @@ def ensure_system_settings():
             )
             """
         )
-        cur.execute(
+        await conn.execute(
             """
             INSERT INTO system_settings (key, value)
-            VALUES (%s, %s)
+            VALUES ($1, $2)
             ON CONFLICT (key) DO NOTHING
             """,
-            (SYSTEM_PAUSED_KEY, "false"),
+            SYSTEM_PAUSED_KEY,
+            "false",
         )
-        conn.commit()
     finally:
-        cur.close()
-        close_db(conn)
+        await release_conn(conn)
 
 
-def fetch_system_paused(cur):
-    cur.execute("SELECT value FROM system_settings WHERE key = %s", (SYSTEM_PAUSED_KEY,))
-    row = cur.fetchone()
-    return bool(row and row[0] == "true")
+async def fetch_system_paused(conn):
+    row = await conn.fetchrow("SELECT value FROM system_settings WHERE key = $1", SYSTEM_PAUSED_KEY)
+    return bool(row and row["value"] == "true")
 
 
 def _check_key(expected, provided):
@@ -170,7 +199,7 @@ def _check_key(expected, provided):
         return
     if not expected:
         raise HTTPException(status_code=500, detail="Server misconfigured")
-    if provided != expected:
+    if not secrets.compare_digest(str(provided or ""), expected):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
@@ -182,44 +211,41 @@ def require_worker_key(x_api_key: str = Header(None)):
     _check_key(WORKER_API_KEY, x_api_key)
 
 
+def _rate_limit(request: Request, key: str):
+    now = time.monotonic()
+    window_start = now - RATE_LIMIT_WINDOW_S
+    bucket = _rate_limit_buckets[key]
+    bucket[:] = [t for t in bucket if t > window_start]
+    if len(bucket) >= RATE_LIMIT_MAX:
+        raise HTTPException(status_code=429, detail="Rate limit exceeded")
+    bucket.append(now)
+
+
 # ---------------- JOB APIs ----------------
 
 @app.post("/jobs")
-def create_job(payload: dict, _: None = Depends(require_admin_key)):
-    """Create a new job"""
-    conn = get_db()
+async def create_job(payload: JobCreate, _: None = Depends(require_admin_key)):
+    conn = await get_conn()
     try:
-        cur = conn.cursor()
-        cur.execute(
-            """
-            INSERT INTO jobs (status, total_steps)
-            VALUES ('pending', %s)
-            RETURNING id
-            """,
-            (int(payload["total_steps"]),)
+        job_id = await conn.fetchval(
+            "INSERT INTO jobs (status, total_steps) VALUES ('pending', $1) RETURNING id",
+            payload.total_steps,
         )
-        job_id = cur.fetchone()[0]
-
-        cur.execute(
-            "INSERT INTO checkpoints (job_id, step) VALUES (%s, 0)",
-            (job_id,)
-        )
-
-        conn.commit()
+        await conn.execute("INSERT INTO checkpoints (job_id, step) VALUES ($1, 0)", job_id)
+        job_created_total.inc()
     finally:
-        cur.close()
-        close_db(conn)
-
+        await release_conn(conn)
+    # Push into Redis stream so waiting workers unblock immediately
+    if _redis is not None:
+        await _redis.xadd(REDIS_STREAM, {"job_id": str(job_id)})
     return {"job_id": job_id}
 
 
 @app.get("/jobs/progress")
-def get_job_progress(_: None = Depends(require_admin_key)):
-    """Dashboard API"""
-    conn = get_db()
+async def get_job_progress(_: None = Depends(require_admin_key)):
+    conn = await get_conn()
     try:
-        cur = conn.cursor()
-        cur.execute(
+        rows = await conn.fetch(
             """
             SELECT j.id, j.status, j.worker_id, j.total_steps, c.step
             FROM jobs j
@@ -227,255 +253,251 @@ def get_job_progress(_: None = Depends(require_admin_key)):
             ORDER BY j.id
             """
         )
-        rows = cur.fetchall()
     finally:
-        cur.close()
-        close_db(conn)
-
+        await release_conn(conn)
     return [
         {
-            "id": r[0],
-            "status": r[1],
-            "worker_id": r[2],
-            "total_steps": r[3],
-            "step": r[4],
+            "id": r["id"],
+            "status": r["status"],
+            "worker_id": r["worker_id"],
+            "total_steps": r["total_steps"],
+            "step": r["step"],
         }
         for r in rows
     ]
 
 
+async def _reconcile_pending_jobs():
+    """Push any DB-pending jobs back into the Redis stream.
+
+    Idempotent: the DB FOR UPDATE SKIP LOCKED in assign_next_job deduplicates
+    any duplicate stream messages, so harmless to call multiple times.
+    """
+    if _redis is None or _pool is None:
+        return
+    conn = await get_conn()
+    try:
+        rows = await conn.fetch("SELECT id FROM jobs WHERE status = 'pending'")
+        for r in rows:
+            await _redis.xadd(REDIS_STREAM, {"job_id": str(r["id"])})
+        if rows:
+            logger.info("Reconciled %d pending job(s) into stream", len(rows))
+    except Exception as e:
+        logger.warning("Reconciliation error: %s", e)
+    finally:
+        await release_conn(conn)
+
+
+async def _reconcile_loop():
+    """Background task: re-queue stranded pending jobs every RECONCILE_INTERVAL_S."""
+    while True:
+        await asyncio_sleep(RECONCILE_INTERVAL_S)
+        await _reconcile_pending_jobs()
+
+
 @app.post("/next-job")
-def assign_next_job(payload: dict, _: None = Depends(require_worker_key)):
-    """
-    Atomically assign the next available job to a worker.
-    Uses FOR UPDATE SKIP LOCKED and verifies UPDATE succeeded to avoid races.
-    """
-    worker_id = payload.get("worker_id")
-    try:
-        wait_ms = int(payload.get("wait_ms") or 0)
-    except Exception:
-        wait_ms = 0
-    if wait_ms < 0:
-        wait_ms = 0
-    if wait_ms > NEXT_JOB_MAX_WAIT_MS:
-        wait_ms = NEXT_JOB_MAX_WAIT_MS
-    deadline = time.monotonic() + (wait_ms / 1000.0) if wait_ms > 0 else None
-    _dbg("next-job entry", {"worker_id": worker_id}, "H2")
+async def assign_next_job(request: Request, payload: AssignJob, _: None = Depends(require_worker_key)):
+    _rate_limit(request, payload.worker_id or "unknown")
+    worker_id = payload.worker_id
+    wait_ms = min(payload.wait_ms, NEXT_JOB_MAX_WAIT_MS)
+    consumer = f"worker_{worker_id}"
 
-    conn = get_db()
-    try:
-        cur = conn.cursor()
-        while True:
-            if fetch_system_paused(cur):
-                conn.commit()
-                return {}
+    if _redis is None:
+        raise HTTPException(status_code=503, detail="Job queue unavailable")
 
-            # Start transaction (psycopg2 default is a transaction until commit/rollback)
-            # Lock one pending job row (skip locked prevents blocking other workers)
-            cur.execute(
+    # Block on Redis stream — unblocks the moment a job is published
+    block_ms = wait_ms if wait_ms > 0 else 100  # short poll if no wait requested
+    try:
+        messages = await _redis.xreadgroup(
+            groupname=REDIS_GROUP,
+            consumername=consumer,
+            streams={REDIS_STREAM: ">"},
+            count=1,
+            block=block_ms,
+        )
+    except Exception as e:
+        logger.warning("Redis xreadgroup error: %s", e)
+        return {}
+
+    if not messages:
+        return {}
+
+    # messages = [(stream_key, [(msg_id, {"job_id": "42"})])] with decode_responses=True
+    msg_id, fields = messages[0][1][0]
+    job_id_str = fields.get("job_id")
+    if not job_id_str:
+        await _redis.xack(REDIS_STREAM, REDIS_GROUP, msg_id)
+        return {}
+
+    job_id = int(job_id_str)
+
+    conn = await get_conn()
+    try:
+        # Check system pause before doing DB work
+        if await fetch_system_paused(conn):
+            # ACK so the message isn't stuck in PEL; reconcile will re-add pending jobs
+            await _redis.xack(REDIS_STREAM, REDIS_GROUP, msg_id)
+            return {}
+
+        async with conn.transaction():
+            row = await conn.fetchrow(
                 """
                 SELECT j.id, j.total_steps, c.step
                 FROM jobs j
                 JOIN checkpoints c ON j.id = c.job_id
-                WHERE j.status = 'pending'
-                ORDER BY j.id
-                LIMIT 1
+                WHERE j.id = $1 AND j.status = 'pending'
                 FOR UPDATE SKIP LOCKED
-                """
+                """,
+                job_id,
             )
-            row = cur.fetchone()
 
-            # debug snapshot of jobs
-            try:
-                cur.execute("SELECT id, status FROM jobs ORDER BY id")
-                all_jobs = cur.fetchall()
-            except Exception:
-                all_jobs = []
-
-            _dbg("next-job after SELECT", {
-                "row": list(row) if row else None,
-                "all_jobs": [{"id": r[0], "status": r[1]} for r in all_jobs]
-            }, "H2")
-
-            if row:
-                job_id, total_steps, current_step = row
-
-                # Update only if still pending (safety) and check rowcount
-                cur.execute(
-                    """
-                    UPDATE jobs
-                    SET status = 'running', worker_id = %s
-                    WHERE id = %s AND status = 'pending'
-                    """,
-                    (worker_id, job_id)
-                )
-
-                if cur.rowcount != 1:
-                    # someone else claimed it; rollback/return empty
-                    conn.rollback()
-                    _dbg("next-job: UPDATE failed rowcount != 1", {"job_id": job_id}, "H4")
-                    return {}
-
-                conn.commit()
-                _dbg("next-job returning job", {"job_id": job_id, "total_steps": total_steps, "start_step": current_step}, "H2")
-                return {
-                    "job_id": job_id,
-                    "total_steps": total_steps,
-                    "start_step": current_step,
-                }
-
-            conn.commit()  # nothing taken; end txn before waiting
-            if not deadline or time.monotonic() >= deadline:
+            if not row:
+                # Already claimed by another worker or doesn't exist — ACK and return
+                await _redis.xack(REDIS_STREAM, REDIS_GROUP, msg_id)
                 return {}
-            time.sleep(NEXT_JOB_POLL_S)
 
-    except Exception as e:
-        conn.rollback()
-        _dbg("next-job exception", {"error": str(e)}, "H1")
-        return {}
+            updated = await conn.execute(
+                "UPDATE jobs SET status = 'running', worker_id = $1 WHERE id = $2 AND status = 'pending'",
+                worker_id,
+                job_id,
+            )
+            if updated != "UPDATE 1":
+                await _redis.xack(REDIS_STREAM, REDIS_GROUP, msg_id)
+                return {}
+
+            # ACK only after a successful DB assignment
+            await _redis.xack(REDIS_STREAM, REDIS_GROUP, msg_id)
+            return {
+                "job_id": job_id,
+                "total_steps": row["total_steps"],
+                "start_step": row["step"],
+            }
     finally:
-        cur.close()
-        close_db(conn)
+        await release_conn(conn)
 
 
 # ---------------- WORKER CONTROL ----------------
 
 @app.post("/workers/start")
-def start_worker(_: None = Depends(require_admin_key)):
-    """
-    Start a real worker process.
-    Worker self-registers in DB.
-    """
+async def start_worker(_: None = Depends(require_admin_key)):
     if not ALLOW_SPAWN_WORKERS:
         raise HTTPException(status_code=403, detail="Worker spawning disabled")
 
-    cwd = Path(__file__).resolve().parents[1]  # project root
-    _dbg("start_worker: about to spawn", {"cwd": str(cwd), "worker_script": "worker/worker.py"}, "H1")
-
-    conn = get_db()
+    cwd = Path(__file__).resolve().parents[1]
+    conn = await get_conn()
     try:
-        cur = conn.cursor()
-        cur.execute("INSERT INTO workers DEFAULT VALUES RETURNING id")
-        worker_id = cur.fetchone()[0]
-        conn.commit()
+        worker_id = await conn.fetchval("INSERT INTO workers DEFAULT VALUES RETURNING id")
     finally:
-        cur.close()
-        close_db(conn)
+        await release_conn(conn)
 
     worker_script = cwd / "worker" / "worker.py"
-    _dbg("start_worker: spawning", {"worker_script_abs": str(worker_script), "exists": worker_script.exists()}, "H1")
-
+    _dbg("start_worker: spawning", {"worker_script_abs": str(worker_script), "exists": worker_script.exists()})
     try:
         err_log = cwd / ".cursor" / f"worker_{worker_id}_stderr.log"
         err_log.parent.mkdir(parents=True, exist_ok=True)
         err_f = open(err_log, "w")
+        # Build env: inherit everything, then guarantee PYTHONPATH includes the
+        # repo root (/app in Docker) so `from common.debug import _dbg` resolves.
+        worker_env = os.environ.copy()
+        existing_pp = worker_env.get("PYTHONPATH", "")
+        repo_root = str(cwd)
+        if repo_root not in existing_pp.split(os.pathsep):
+            worker_env["PYTHONPATH"] = repo_root + (os.pathsep + existing_pp if existing_pp else "")
         process = subprocess.Popen(
             [str(sys.executable), str(worker_script), str(worker_id)],
             cwd=str(cwd),
+            env=worker_env,
             stderr=err_f,
-            stdout=err_f,
+            stdout=subprocess.DEVNULL,
         )
-        _dbg("start_worker: spawned", {"worker_id": worker_id, "pid": process.pid, "err_log": str(err_log)}, "H1")
+        _dbg("start_worker: spawned", {"worker_id": worker_id, "pid": process.pid, "err_log": str(err_log)})
     except Exception as e:
-        _dbg("start_worker: spawn FAILED", {"worker_id": worker_id, "error": str(e)}, "H1")
+        _dbg("start_worker: spawn FAILED", {"worker_id": worker_id, "error": str(e)})
         raise
 
     return {"message": "worker created", "worker_id": worker_id}
 
 
 @app.post("/workers/log")
-def worker_log(payload: dict, _: None = Depends(require_worker_key)):
-    """Receive logs from workers and persist to DB"""
-    worker_id = payload.get("worker_id")
-    conn = get_db()
-    cur = conn.cursor()
+async def worker_log(payload: WorkerLogPayload, _: None = Depends(require_worker_key)):
+    worker_id = payload.worker_id
+    conn = await get_conn()
     try:
         try:
             worker_id = int(worker_id)
         except Exception:
-            conn.commit()
             return {"ok": False}
 
-        # Ensure the worker exists to avoid FK errors if workers table was cleared.
-        cur.execute(
-            "INSERT INTO workers (id, status) VALUES (%s, 'running') ON CONFLICT (id) DO NOTHING",
-            (worker_id,)
+        await conn.execute(
+            "INSERT INTO workers (id, status) VALUES ($1, 'running') ON CONFLICT (id) DO NOTHING",
+            worker_id,
         )
-        cur.execute(
+        await conn.execute(
             """
             INSERT INTO worker_logs (worker_id, level, message)
-            SELECT %s, %s, %s
-            WHERE EXISTS (SELECT 1 FROM workers WHERE id = %s)
+            SELECT $1, $2, $3
+            WHERE EXISTS (SELECT 1 FROM workers WHERE id = $1)
             """,
-            (worker_id, payload.get("level"), payload.get("message"), worker_id)
+            worker_id,
+            payload.level,
+            payload.message,
         )
-        conn.commit()
-        return {"ok": True}
     except Exception as e:
-        conn.rollback()
-        _dbg("worker_log exception", {"error": str(e), "worker_id": worker_id}, "H6")
+        _dbg("worker_log exception", {"error": str(e), "worker_id": worker_id})
         return {"ok": False}
     finally:
-        cur.close()
-        close_db(conn)
+        await release_conn(conn)
+    return {"ok": True}
 
 
 @app.post("/workers/heartbeat")
-def worker_heartbeat(payload: dict, _: None = Depends(require_worker_key)):
-    """Update worker heartbeat (and upsert worker row)."""
-    worker_id = payload.get("worker_id")
+async def worker_heartbeat(payload: HeartbeatPayload, _: None = Depends(require_worker_key)):
+    worker_id = payload.worker_id
     if worker_id is None:
         return {"ok": False}
 
-    conn = get_db()
+    conn = await get_conn()
     try:
-        cur = conn.cursor()
-        cur.execute(
+        await conn.execute(
             """
             INSERT INTO workers (id, status, last_heartbeat)
-            VALUES (%s, 'running', NOW())
+            VALUES ($1, 'running', NOW())
             ON CONFLICT (id)
             DO UPDATE SET status = 'running', last_heartbeat = NOW()
             """,
-            (worker_id,)
+            worker_id,
         )
-        conn.commit()
     finally:
-        cur.close()
-        close_db(conn)
+        await release_conn(conn)
     return {"ok": True}
 
 
 @app.get("/workers/status")
-def get_worker_status(_: None = Depends(require_admin_key)):
-    """Return worker status list and active/idle/stale counts."""
-    conn = get_db()
+async def get_worker_status(_: None = Depends(require_admin_key)):
+    conn = await get_conn()
     try:
-        cur = conn.cursor()
-        cur.execute(
+        rows = await conn.fetch(
             """
-            SELECT w.id, w.status, w.last_heartbeat, j.id
+            SELECT w.id, w.status, w.last_heartbeat, j.id AS current_job
             FROM workers w
             LEFT JOIN jobs j
                 ON j.worker_id = w.id AND j.status = 'running'
             ORDER BY w.id
             """
         )
-        rows = cur.fetchall()
     finally:
-        cur.close()
-        close_db(conn)
+        await release_conn(conn)
 
     now = time.time()
     workers = []
     active = idle = stale = 0
-    for worker_id, status, last_heartbeat, job_id in rows:
-        last_ts = last_heartbeat.timestamp() if last_heartbeat else None
+    for row in rows:
+        last_ts = row["last_heartbeat"].timestamp() if row["last_heartbeat"] else None
         is_stale = (last_ts is None) or ((now - last_ts) > WORKER_STALE_S)
         if is_stale:
             state = "stale"
             stale += 1
-        elif job_id is not None:
+        elif row["current_job"] is not None:
             state = "active"
             active += 1
         else:
@@ -483,13 +505,17 @@ def get_worker_status(_: None = Depends(require_admin_key)):
             idle += 1
         workers.append(
             {
-                "id": worker_id,
+                "id": row["id"],
                 "state": state,
-                "status": status,
-                "last_heartbeat": last_heartbeat.isoformat() if last_heartbeat else None,
-                "current_job_id": job_id,
+                "status": row["status"],
+                "last_heartbeat": row["last_heartbeat"].isoformat() if row["last_heartbeat"] else None,
+                "current_job_id": row["current_job"],
             }
         )
+
+    worker_count.labels(state="active").set(active)
+    worker_count.labels(state="idle").set(idle)
+    worker_count.labels(state="stale").set(stale)
 
     return {
         "counts": {"active": active, "idle": idle, "stale": stale},
@@ -498,88 +524,136 @@ def get_worker_status(_: None = Depends(require_admin_key)):
 
 
 @app.get("/workers/logs")
-def get_worker_logs(limit: int = 50, _: None = Depends(require_admin_key)):
-    conn = get_db()
+async def get_worker_logs(limit: int = 50, _: None = Depends(require_admin_key)):
+    conn = await get_conn()
     try:
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT id, worker_id, level, message, created_at FROM worker_logs ORDER BY id DESC LIMIT %s",
-            (limit,)
+        rows = await conn.fetch(
+            "SELECT id, worker_id, level, message, created_at FROM worker_logs ORDER BY id DESC LIMIT $1",
+            limit,
         )
-        rows = cur.fetchall()
     finally:
-        cur.close()
-        close_db(conn)
-
+        await release_conn(conn)
     return [
-        {"id": r[0], "worker_id": r[1], "level": r[2], "message": r[3], "created_at": r[4].isoformat()}
+        {"id": r["id"], "worker_id": r["worker_id"], "level": r["level"], "message": r["message"], "created_at": r["created_at"].isoformat()}
         for r in rows
     ]
 
 
-# ---------------- ADMIN / STATS APIs ----------------
+# ---------------- SSE ----------------
+
+@app.get("/events")
+async def sse_events(_: None = Depends(require_admin_key)):
+    async def event_generator():
+        while True:
+            conn = await get_conn()
+            try:
+                stats_row = await conn.fetchrow("""
+                    SELECT
+                        COUNT(*)                                          AS total_jobs,
+                        COUNT(*) FILTER (WHERE status = 'pending')        AS pending_jobs,
+                        COUNT(*) FILTER (WHERE status = 'running')        AS running_jobs,
+                        COUNT(*) FILTER (WHERE status = 'completed')      AS completed_jobs,
+                        COALESCE(SUM(total_steps), 0)                     AS total_steps,
+                        COALESCE(SUM(c.step), 0)                          AS completed_steps
+                    FROM jobs j
+                    LEFT JOIN checkpoints c ON c.job_id = j.id
+                """)
+                total_workers = await conn.fetchval("SELECT COUNT(*) FROM workers")
+                system_paused = await fetch_system_paused(conn)
+
+                total_steps = int(stats_row["total_steps"]) if stats_row else 0
+                completed_steps = int(stats_row["completed_steps"]) if stats_row else 0
+                overall_pct = int((completed_steps / total_steps) * 100) if total_steps > 0 else 0
+
+                jobs = await conn.fetch("""
+                    SELECT j.id, j.status, j.worker_id, j.total_steps, c.step
+                    FROM jobs j
+                    JOIN checkpoints c ON j.id = c.job_id
+                    ORDER BY j.id
+                """)
+                workers = await conn.fetch("""
+                    SELECT w.id, w.status, w.last_heartbeat, j.id AS current_job
+                    FROM workers w
+                    LEFT JOIN jobs j ON j.worker_id = w.id AND j.status = 'running'
+                    ORDER BY w.id
+                """)
+                stats_dict = {
+                    "total_jobs": stats_row["total_jobs"] if stats_row else 0,
+                    "pending_jobs": stats_row["pending_jobs"] if stats_row else 0,
+                    "running_jobs": stats_row["running_jobs"] if stats_row else 0,
+                    "completed_jobs": stats_row["completed_jobs"] if stats_row else 0,
+                    "total_workers": total_workers,
+                    "system_paused": system_paused,
+                    "overall_pct": overall_pct,
+                }
+                payload = {
+                    "stats": stats_dict,
+                    "jobs": [dict(r) for r in jobs],
+                    "workers": [dict(r) for r in workers],
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                }
+                yield f"data: {json.dumps(payload, default=str)}\n\n"
+            except Exception as e:
+                _dbg("sse exception", {"error": str(e)})
+                yield f"data: {json.dumps({'error': str(e)})}\n\n"
+            finally:
+                await release_conn(conn)
+            await asyncio_sleep(2)
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
+# ---------------- HEALTH ----------------
 
 @app.get("/health")
-def health():
+async def health():
     return {"ok": True}
 
 
-@app.get("/health/db")
-def health_db():
-    conn = get_db()
+@app.get("/health/ready")
+async def health_ready():
+    conn = await get_conn()
     try:
-        cur = conn.cursor()
-        cur.execute("SELECT 1")
-        cur.fetchone()
+        await conn.execute("SELECT 1")
+        status = "ready"
+    except Exception:
+        status = "not_ready"
     finally:
-        cur.close()
-        close_db(conn)
-    return {"ok": True}
+        await release_conn(conn)
+    return {"status": status}
 
+
+@app.get("/health/live")
+async def health_live():
+    return {"status": "live"}
+
+
+# ---------------- SYSTEM / STATS ----------------
 
 @app.get("/system/state")
-def system_state(_: None = Depends(require_worker_key)):
-    conn = get_db()
+async def system_state(_: None = Depends(require_worker_key)):
+    conn = await get_conn()
     try:
-        cur = conn.cursor()
-        system_paused = fetch_system_paused(cur)
+        paused = await fetch_system_paused(conn)
     finally:
-        cur.close()
-        close_db(conn)
-    return {"system_paused": system_paused}
+        await release_conn(conn)
+    return {"system_paused": paused}
 
 
 @app.get("/stats")
-def get_stats(_: None = Depends(require_admin_key)):
-    conn = get_db()
+async def get_stats(_: None = Depends(require_admin_key)):
+    conn = await get_conn()
     try:
-        cur = conn.cursor()
-
-        cur.execute("SELECT COUNT(*) FROM jobs")
-        total_jobs = cur.fetchone()[0]
-
-        cur.execute("SELECT COUNT(*) FROM jobs WHERE status = 'pending'")
-        pending_jobs = cur.fetchone()[0]
-
-        cur.execute("SELECT COUNT(*) FROM jobs WHERE status = 'running'")
-        running_jobs = cur.fetchone()[0]
-
-        cur.execute("SELECT COUNT(*) FROM jobs WHERE status = 'completed'")
-        completed_jobs = cur.fetchone()[0]
-
-        cur.execute("SELECT COALESCE(SUM(total_steps),0) FROM jobs")
-        total_steps = cur.fetchone()[0] or 0
-
-        cur.execute("SELECT COALESCE(SUM(c.step),0) FROM checkpoints c")
-        completed_steps = cur.fetchone()[0] or 0
-
-        cur.execute("SELECT COUNT(*) FROM workers")
-        total_workers = cur.fetchone()[0]
-
-        system_paused = fetch_system_paused(cur)
+        total_jobs = await conn.fetchval("SELECT COUNT(*) FROM jobs")
+        pending_jobs = await conn.fetchval("SELECT COUNT(*) FROM jobs WHERE status = 'pending'")
+        running_jobs = await conn.fetchval("SELECT COUNT(*) FROM jobs WHERE status = 'running'")
+        completed_jobs = await conn.fetchval("SELECT COUNT(*) FROM jobs WHERE status = 'completed'")
+        total_steps = await conn.fetchval("SELECT COALESCE(SUM(total_steps),0) FROM jobs") or 0
+        completed_steps = await conn.fetchval("SELECT COALESCE(SUM(c.step),0) FROM checkpoints c") or 0
+        total_workers = await conn.fetchval("SELECT COUNT(*) FROM workers")
+        system_paused = await fetch_system_paused(conn)
     finally:
-        cur.close()
-        close_db(conn)
+        await release_conn(conn)
 
     overall_pct = 0
     if total_steps > 0:
@@ -599,64 +673,54 @@ def get_stats(_: None = Depends(require_admin_key)):
 
 
 @app.post("/jobs/clear")
-def clear_jobs(_: None = Depends(require_admin_key)):
-    conn = get_db()
+async def clear_jobs(_: None = Depends(require_admin_key)):
+    conn = await get_conn()
     try:
-        cur = conn.cursor()
-        cur.execute("TRUNCATE TABLE checkpoints, jobs RESTART IDENTITY CASCADE")
-        conn.commit()
+        await conn.execute("TRUNCATE TABLE checkpoints, jobs RESTART IDENTITY CASCADE")
     finally:
-        cur.close()
-        close_db(conn)
+        await release_conn(conn)
     return {"ok": True}
 
 
 @app.post("/workers/clear")
-def clear_workers(_: None = Depends(require_admin_key)):
-    conn = get_db()
+async def clear_workers(_: None = Depends(require_admin_key)):
+    conn = await get_conn()
     try:
-        cur = conn.cursor()
-        cur.execute("UPDATE jobs SET status = 'pending' WHERE status = 'running'")
-        cur.execute("UPDATE jobs SET worker_id = NULL WHERE worker_id IS NOT NULL")
-        cur.execute("DELETE FROM workers")
+        await conn.execute("UPDATE jobs SET status = 'pending' WHERE status = 'running'")
+        await conn.execute("UPDATE jobs SET worker_id = NULL WHERE worker_id IS NOT NULL")
+        await conn.execute("DELETE FROM workers")
         try:
-            cur.execute("ALTER SEQUENCE workers_id_seq RESTART WITH 1")
+            await conn.execute("ALTER SEQUENCE workers_id_seq RESTART WITH 1")
         except Exception:
             pass
-        conn.commit()
     finally:
-        cur.close()
-        close_db(conn)
-    return {"ok": True}
+        await release_conn(conn)
+    return {"ok": True, "note": "worker IDs reset if sequence existed"}
 
 
 @app.post("/system/stop")
-def stop_system(_: None = Depends(require_admin_key)):
-    conn = get_db()
+async def stop_system(_: None = Depends(require_admin_key)):
+    conn = await get_conn()
     try:
-        cur = conn.cursor()
-        cur.execute(
-            "UPDATE system_settings SET value = %s, updated_at = NOW() WHERE key = %s",
-            ("true", SYSTEM_PAUSED_KEY),
+        await conn.execute(
+            "UPDATE system_settings SET value = $1, updated_at = NOW() WHERE key = $2",
+            "true",
+            SYSTEM_PAUSED_KEY,
         )
-        conn.commit()
     finally:
-        cur.close()
-        close_db(conn)
+        await release_conn(conn)
     return {"paused": True}
 
 
 @app.post("/system/continue")
-def continue_system(_: None = Depends(require_admin_key)):
-    conn = get_db()
+async def continue_system(_: None = Depends(require_admin_key)):
+    conn = await get_conn()
     try:
-        cur = conn.cursor()
-        cur.execute(
-            "UPDATE system_settings SET value = %s, updated_at = NOW() WHERE key = %s",
-            ("false", SYSTEM_PAUSED_KEY),
+        await conn.execute(
+            "UPDATE system_settings SET value = $1, updated_at = NOW() WHERE key = $2",
+            "false",
+            SYSTEM_PAUSED_KEY,
         )
-        conn.commit()
     finally:
-        cur.close()
-        close_db(conn)
+        await release_conn(conn)
     return {"paused": False}

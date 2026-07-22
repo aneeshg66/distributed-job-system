@@ -1,5 +1,12 @@
 fastapi
-uvicorn
-psycopg2-binary
+uvicorn[standard]
+asyncpg
+pydantic
 python-dotenv
 requests
+redis
+opentelemetry-api
+opentelemetry-sdk
+opentelemetry-instrumentation-fastapi
+opentelemetry-exporter-otlp
+prometheus-fastapi-instrumentator

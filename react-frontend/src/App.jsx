@@ -18,6 +18,7 @@ export default function App() {
   const [workerCounts, setWorkerCounts] = useState({ active: 0, idle: 0, stale: 0 });
   const [workerCountInput, setWorkerCountInput] = useState("1");
   const [throughput, setThroughput] = useState(0);
+  const [connected, setConnected] = useState(false);
   const [confirmUntil, setConfirmUntil] = useState({ clearJobs: 0, clearWorkers: 0 });
   const autoStartedRef = useRef(false);
   const prevJobsRef = useRef({});
@@ -66,33 +67,6 @@ export default function App() {
     } catch (err) {
       console.error("Failed to load stats:", err);
       setStats(null);
-    }
-  };
-
-  const loadWorkers = async () => {
-    try {
-      const res = await api.get("/workers/status");
-      setWorkers(res.data.workers || []);
-      setWorkerCounts(res.data.counts || { active: 0, idle: 0, stale: 0 });
-    } catch (err) {
-      console.error("Failed to load worker status:", err);
-      setWorkers([]);
-      setWorkerCounts({ active: 0, idle: 0, stale: 0 });
-    }
-  };
-
-  const createJob = async () => {
-    if (!steps) return;
-    try {
-      await api.post("/jobs", {
-        total_steps: Number(steps),
-      });
-      setSteps("");
-      loadJobs();
-      showMessage("Job created");
-    } catch (err) {
-      console.error("Failed to create job:", err);
-      showMessage("Failed to create job. Is the backend running?", "error");
     }
   };
 
@@ -158,6 +132,75 @@ export default function App() {
     showMessage("System resumed");
   };
 
+  const loadWorkers = async () => {
+    try {
+      const res = await api.get("/workers/status");
+      setWorkers(res.data.workers || []);
+      setWorkerCounts(res.data.counts || { active: 0, idle: 0, stale: 0 });
+    } catch (err) {
+      console.error("Failed to load worker status:", err);
+      setWorkers([]);
+      setWorkerCounts({ active: 0, idle: 0, stale: 0 });
+    }
+  };
+
+  const createJob = async () => {
+    if (!steps) return;
+    try {
+      await api.post("/jobs", {
+        total_steps: Number(steps),
+      });
+      setSteps("");
+      loadJobs();
+      showMessage("Job created");
+    } catch (err) {
+      console.error("Failed to create job:", err);
+      showMessage("Failed to create job. Is the backend running?", "error");
+    }
+  };
+
+  useEffect(() => {
+    let es;
+    let reconnectTimer;
+
+    const connect = () => {
+      const url = `${API_BASE}/events`;
+      es = new EventSource(url);
+      es.onopen = () => setConnected(true);
+      es.onerror = () => {
+        setConnected(false);
+        es.close();
+        reconnectTimer = setTimeout(connect, 3000);
+      };
+      es.onmessage = (event) => {
+        try {
+          const data = JSON.parse(event.data);
+          if (data.error) return;
+          setStats((prev) => ({
+            ...prev,
+            total_jobs: data.stats.total_jobs,
+            pending_jobs: data.stats.pending_jobs,
+            running_jobs: data.stats.running_jobs,
+            completed_jobs: data.stats.completed_jobs,
+            total_workers: data.stats.total_workers,
+            system_paused: data.stats.system_paused,
+            overall_pct: data.stats.overall_pct,
+          }));
+          setJobs(data.jobs || []);
+          setWorkers(data.workers || []);
+        } catch (err) {
+          console.error("SSE parse error:", err);
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      if (es) es.close();
+      clearTimeout(reconnectTimer);
+    };
+  }, [API_BASE]);
+
   useEffect(() => {
     loadJobs();
     loadStats();
@@ -182,9 +225,11 @@ export default function App() {
     <div className="container">
       <div className="dashboard">
         <h2>Distributed Job Dashboard</h2>
-
         <div className={`system-banner ${stats?.system_paused ? "paused" : "running"}`}>
           {stats?.system_paused ? "System Paused" : "System Running"}
+          <span className={`sse-badge ${connected ? "connected" : "disconnected"}`}>
+            {connected ? "LIVE" : "RECONNECTING..."}
+          </span>
         </div>
 
         {message && (
@@ -227,9 +272,9 @@ export default function App() {
 
         <div className="summary">
           <div className="counts">
-            <strong>Total Jobs:</strong> {stats ? stats.total_jobs : "-"} &nbsp; 
-            <strong>Workers:</strong> {stats ? stats.total_workers : "-"} &nbsp; 
-            <strong>Queue:</strong> {stats ? stats.pending_jobs : "-"} &nbsp; 
+            <strong>Total Jobs:</strong> {stats ? stats.total_jobs : "-"} &nbsp;
+            <strong>Workers:</strong> {stats ? stats.total_workers : "-"} &nbsp;
+            <strong>Queue:</strong> {stats ? stats.pending_jobs : "-"} &nbsp;
             <strong>Throughput:</strong> {throughput} jobs/min
             {stats?.system_paused && (
               <span className="paused-badge">PAUSED</span>
