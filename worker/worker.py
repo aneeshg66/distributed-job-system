@@ -1,9 +1,10 @@
 # worker/worker.py
+import base64
+import random
+import socket
 import time
 import requests
-import psycopg2
 import os
-import json
 from pathlib import Path
 from dotenv import load_dotenv
 import sys
@@ -12,7 +13,7 @@ import signal
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-load_dotenv(ROOT / ".env", override=True)
+load_dotenv(ROOT / ".env")  # real environment variables win over .env
 
 from opentelemetry import metrics
 from opentelemetry.sdk.metrics import MeterProvider
@@ -20,6 +21,7 @@ from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExporter
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.instrumentation.requests import RequestsInstrumentor
+from common import sandbox
 from common.debug import _dbg
 
 resource = Resource(attributes={"service.name": "djs-worker", "service.version": "1.0.0"})
@@ -55,9 +57,9 @@ worker_job_duration = meter.create_histogram(
     description="Duration of job processing in seconds",
     unit="s",
 )
-worker_steps_total = meter.create_counter(
-    "djs.worker.steps.total",
-    description="Total steps executed by worker",
+worker_crashes_total = meter.create_counter(
+    "djs.worker.crashes.total",
+    description="Job executions that ended in a crash (timeout, oom, segv, killed)",
 )
 worker_heartbeat_total = meter.create_counter(
     "djs.worker.heartbeat.total",
@@ -71,6 +73,10 @@ WAIT_MS = int(os.getenv("WORKER_WAIT_MS", "5000"))
 IDLE_BACKOFF_S = float(os.getenv("WORKER_IDLE_BACKOFF_S", "0.2"))
 PAUSE_POLL_S = float(os.getenv("WORKER_PAUSE_POLL_S", "0.5"))
 HEARTBEAT_INTERVAL_S = float(os.getenv("WORKER_HEARTBEAT_S", "2"))
+POOL = os.getenv("WORKER_POOL", "main")
+HOST = os.getenv("WORKER_HOST") or socket.gethostname()
+# Chaos: probability that a job is SIGKILLed mid-run, imitating a flaky host.
+CHAOS_KILL_P = float(os.getenv("WORKER_CHAOS_KILL_P", "0"))
 _last_heartbeat = 0.0
 _running = True
 
@@ -84,45 +90,23 @@ signal.signal(signal.SIGINT, _handle_signal)
 signal.signal(signal.SIGTERM, _handle_signal)
 
 
-def get_db(retries: int = 3, delay: float = 1.0):
-    last_exc = None
-    for attempt in range(retries):
+def register():
+    for attempt in range(10):
         try:
-            conn = psycopg2.connect(
-                host=os.getenv("DB_HOST", "127.0.0.1"),
-                port=int(os.getenv("DB_PORT", "5432")),
-                database=os.getenv("DB_NAME", "job_system"),
-                user=os.getenv("DB_USER", "postgres"),
-                password=os.getenv("DB_PASSWORD", ""),
-                connect_timeout=5,
-            )
-            return conn
+            res = requests.post(f"{API}/workers/register", json={"host": HOST, "pool": POOL},
+                                headers=REQUEST_HEADERS, timeout=5)
+            res.raise_for_status()
+            return res.json()["worker_id"]
         except Exception as e:
-            last_exc = e
-            time.sleep(delay)
-    raise last_exc
+            print(f"register failed (attempt {attempt + 1}): {e}", file=sys.stderr)
+            time.sleep(1)
+    raise SystemExit("could not register with manager")
 
 
-worker_id = None
-if len(sys.argv) > 1:
-    try:
-        worker_id = int(sys.argv[1])
-    except Exception:
-        worker_id = None
+worker_id = int(sys.argv[1]) if len(sys.argv) > 1 else register()
 
-if worker_id is None:
-    conn = get_db()
-    try:
-        cur = conn.cursor()
-        cur.execute("INSERT INTO workers DEFAULT VALUES RETURNING id")
-        worker_id = cur.fetchone()[0]
-        conn.commit()
-    finally:
-        cur.close()
-        conn.close()
-
-print(f"Worker {worker_id} started (talking to {API})")
-_dbg("worker process started", {"worker_id": worker_id, "API": API})
+print(f"Worker {worker_id} started on {HOST} in pool {POOL} (talking to {API})")
+_dbg("worker process started", {"worker_id": worker_id, "API": API, "host": HOST, "pool": POOL})
 
 
 def send_log(level, message):
@@ -146,7 +130,7 @@ def send_heartbeat(force=False):
     try:
         requests.post(
             f"{API}/workers/heartbeat",
-            json={"worker_id": worker_id},
+            json={"worker_id": worker_id, "host": HOST, "pool": POOL},
             headers=REQUEST_HEADERS,
             timeout=5,
         )
@@ -179,6 +163,24 @@ def wait_if_paused():
             return
 
 
+def report(job_id, attempt, outcome):
+    body = {"worker_id": worker_id, "attempt": attempt, **outcome.to_dict()}
+    body.pop("stderr_tail")
+    for attempt_no in range(5):
+        try:
+            res = requests.post(f"{API}/jobs/{job_id}/attempts", json=body, headers=REQUEST_HEADERS, timeout=10)
+            if res.status_code == 409:
+                send_log("warn", f"job:{job_id}:attempt:{attempt}:stale_report")
+                return None
+            res.raise_for_status()
+            return res.json()
+        except Exception as e:
+            _dbg("attempt report failed", {"job_id": job_id, "error": str(e)})
+            time.sleep(1 + attempt_no)
+    # Give up: the reaper will record the attempt as lost once our heartbeat lapses.
+    return None
+
+
 send_log("info", "worker_started")
 send_heartbeat(force=True)
 
@@ -189,10 +191,8 @@ while _running:
     wait_if_paused()
     if not _running:
         break
-    _dbg("worker requesting job", {"worker_id": worker_id})
-    send_log("debug", "requesting_job")
     try:
-        payload = {"worker_id": worker_id}
+        payload = {"worker_id": worker_id, "pool": POOL}
         if WAIT_MS > 0:
             payload["wait_ms"] = WAIT_MS
         response = requests.post(
@@ -213,78 +213,32 @@ while _running:
         continue
 
     if not response.get("job_id"):
-        _dbg("worker got no job, sleeping", {"worker_id": worker_id, "response": response})
         if WAIT_MS <= 0:
             time.sleep(IDLE_BACKOFF_S)
         continue
 
     job_id = response["job_id"]
-    total_steps = int(response["total_steps"])
-    step = int(response.get("start_step", 0))
+    attempt = response["attempt"]
+    handler = response["handler"]
+    send_log("info", f"assigned_job:{job_id}:attempt:{attempt}:{handler}")
 
-    _dbg("worker got job, starting execution", {"worker_id": worker_id, "job_id": job_id})
-    send_log("info", f"assigned_job:{job_id}")
+    kill_after_s = None
+    if CHAOS_KILL_P and random.random() < CHAOS_KILL_P:
+        kill_after_s = random.uniform(0.05, 0.3)
+    outcome = sandbox.run(
+        handler,
+        base64.b64decode(response["payload_b64"]),
+        timeout_s=response["timeout_s"],
+        mem_mb=response["mem_mb"],
+        on_tick=send_heartbeat,
+        kill_after_s=kill_after_s,
+    )
+    worker_job_duration.record(outcome.duration_ms / 1000.0)
+    worker_jobs_total.add(1)
+    if outcome.is_crash:
+        worker_crashes_total.add(1, {"kind": outcome.kind})
+    verdict = report(job_id, attempt, outcome)
+    send_log("info" if outcome.kind == "ok" else "warn",
+             f"job:{job_id}:{outcome.kind}:{outcome.signature or ''} -> {verdict and verdict['action']}")
 
-    try:
-        job_start = time.monotonic()
-        for s in range(step + 1, total_steps + 1):
-            if not _running:
-                _dbg("worker received signal, stopping", {"worker_id": worker_id, "job_id": job_id})
-                send_log("info", "worker_stopping")
-                sys.exit(0)
-            send_heartbeat()
-            wait_if_paused()
-            if not _running:
-                sys.exit(0)
-            time.sleep(1)
-
-            conn = get_db()
-            try:
-                cur = conn.cursor()
-                cur.execute(
-                    """
-                    UPDATE checkpoints
-                    SET step = %s, updated_at = NOW()
-                    WHERE job_id = %s
-                    """,
-                    (s, job_id),
-                )
-                conn.commit()
-            finally:
-                cur.close()
-                conn.close()
-
-            worker_steps_total.add(1)
-            send_log("debug", f"job:{job_id}:step:{s}")
-
-        job_duration = time.monotonic() - job_start
-        worker_job_duration.record(job_duration)
-        worker_jobs_total.add(1)
-
-        conn = get_db()
-        try:
-            cur = conn.cursor()
-            cur.execute("UPDATE jobs SET status = 'completed' WHERE id = %s", (job_id,))
-            conn.commit()
-        finally:
-            cur.close()
-            conn.close()
-
-        _dbg("worker completed job, looping for next", {"worker_id": worker_id, "job_id": job_id})
-        send_log("info", f"completed_job:{job_id}")
-
-    except Exception as e:
-        _dbg("worker job failed", {"worker_id": worker_id, "job_id": job_id, "error": str(e), "trace": traceback.format_exc()})
-        send_log("error", f"job:{job_id}:failed:{str(e)}")
-        try:
-            _conn = get_db()
-            try:
-                _cur = _conn.cursor()
-                _cur.execute("UPDATE jobs SET status = 'pending', worker_id = NULL WHERE id = %s", (job_id,))
-                _conn.commit()
-            finally:
-                _cur.close()
-                _conn.close()
-        except Exception:
-            pass
-        time.sleep(2)
+send_log("info", "worker_stopping")

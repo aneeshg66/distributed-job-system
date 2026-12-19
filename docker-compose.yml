@@ -36,6 +36,7 @@ services:
       retries: 5
 
   manager:
+    image: djs-app
     build:
       context: .
       dockerfile: manager/Dockerfile
@@ -45,6 +46,8 @@ services:
     environment:
       DB_HOST: postgres
       REDIS_URL: redis://redis:6379
+      JOB_TIMEOUT_S: ${JOB_TIMEOUT_S:-5}
+      CORS_ORIGINS: http://localhost,http://127.0.0.1,http://localhost:5173,http://127.0.0.1:5173
     depends_on:
       postgres:
         condition: service_healthy
@@ -57,6 +60,68 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+
+  # Workers: each container plays one host. host-flaky kills 30% of the jobs it
+  # runs, imitating bad hardware, so the attribution model has something to
+  # tell apart from a real poison job.
+  worker-a1: &worker
+    image: djs-app
+    build:
+      context: .
+      dockerfile: manager/Dockerfile
+    command: [ "python", "worker/worker.py" ]
+    env_file:
+      - .env
+    environment: &worker-env
+      MANAGER_API: http://manager:8000
+      WORKER_HOST: host-a
+      WORKER_POOL: main
+    mem_limit: 1g
+    depends_on:
+      manager:
+        condition: service_healthy
+
+  worker-a2:
+    <<: *worker
+    environment:
+      <<: *worker-env
+      WORKER_HOST: host-a
+
+  worker-b1:
+    <<: *worker
+    environment:
+      <<: *worker-env
+      WORKER_HOST: host-b
+
+  worker-flaky:
+    <<: *worker
+    environment:
+      <<: *worker-env
+      WORKER_HOST: host-flaky
+      WORKER_CHAOS_KILL_P: "0.3"
+
+  # Canary pool: suspects re-run here, off the fleet.
+  worker-canary:
+    <<: *worker
+    environment:
+      <<: *worker-env
+      WORKER_HOST: canary-1
+      WORKER_POOL: canary
+
+  triage:
+    image: djs-app
+    command: [ "python", "-m", "triage.service" ]
+    env_file:
+      - .env
+    # LLM provider keys (GROQ_API_KEY, GEMINI_API_KEY, ...) come from .env; see .env.example.
+    environment:
+      MANAGER_API: http://manager:8000
+    extra_hosts:
+      - "host.docker.internal:host-gateway"  # reach a local Ollama on the host
+    mem_limit: 1g
+    depends_on:
+      manager:
+        condition: service_healthy
 
   frontend:
     build: ./react-frontend

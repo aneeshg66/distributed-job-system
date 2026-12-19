@@ -1,6 +1,6 @@
-psycopg2-binary
 python-dotenv
 requests
+psutil
 opentelemetry-api
 opentelemetry-sdk
 opentelemetry-exporter-otlp
