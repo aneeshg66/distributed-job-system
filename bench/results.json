@@ -1,0 +1,447 @@
+{
+ "default_scenario": {
+  "jobs": 20000,
+  "hosts": 20,
+  "flaky_hosts": 3,
+  "healthy_rate": 0.005,
+  "flaky_rate": 0.2,
+  "poison_rate": 0.005,
+  "poison_q": 1.0,
+  "bug_classes": 8,
+  "random_stack_frac": 0.2,
+  "window": 500,
+  "seed": 7
+ },
+ "sweeps": {
+  "flaky_rate": {
+   "param": "flaky_rate",
+   "fixed": {},
+   "rows": [
+    {
+     "value": 0.0,
+     "Retry counter, k=3": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 2.989,
+      "attempts_per_job": 1.0135,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Retry counter, k=5": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 4.989,
+      "attempts_per_job": 1.0229,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Attribution (this system)": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 1.0,
+      "attempts_per_job": 1.0046,
+      "canary_attempts_per_1k_jobs": 4.55
+     }
+    },
+    {
+     "value": 0.1,
+     "Retry counter, k=3": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 2.914,
+      "attempts_per_job": 1.0295,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Retry counter, k=5": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 4.882,
+      "attempts_per_job": 1.0389,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Attribution (this system)": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 1.0,
+      "attempts_per_job": 1.0205,
+      "canary_attempts_per_1k_jobs": 9.2
+     }
+    },
+    {
+     "value": 0.2,
+     "Retry counter, k=3": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 2.849,
+      "attempts_per_job": 1.0446,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Retry counter, k=5": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 4.742,
+      "attempts_per_job": 1.0538,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Attribution (this system)": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 1.0,
+      "attempts_per_job": 1.0354,
+      "canary_attempts_per_1k_jobs": 11.75
+     }
+    },
+    {
+     "value": 0.3,
+     "Retry counter, k=3": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 2.51,
+      "fleet_crashes_per_poison_job": 2.763,
+      "attempts_per_job": 1.0609,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Retry counter, k=5": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 4.591,
+      "attempts_per_job": 1.0704,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Attribution (this system)": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 0.978,
+      "attempts_per_job": 1.0515,
+      "canary_attempts_per_1k_jobs": 14.55
+     }
+    },
+    {
+     "value": 0.4,
+     "Retry counter, k=3": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 3.52,
+      "fleet_crashes_per_poison_job": 2.742,
+      "attempts_per_job": 1.0771,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Retry counter, k=5": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 4.538,
+      "attempts_per_job": 1.0867,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Attribution (this system)": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 0.989,
+      "attempts_per_job": 1.0675,
+      "canary_attempts_per_1k_jobs": 14.35
+     }
+    },
+    {
+     "value": 0.5,
+     "Retry counter, k=3": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 4.02,
+      "fleet_crashes_per_poison_job": 2.699,
+      "attempts_per_job": 1.0938,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Retry counter, k=5": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 4.462,
+      "attempts_per_job": 1.1036,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Attribution (this system)": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 1.0,
+      "attempts_per_job": 1.0849,
+      "canary_attempts_per_1k_jobs": 9.85
+     }
+    }
+   ]
+  },
+  "flaky_hosts": {
+   "param": "flaky_hosts",
+   "fixed": {
+    "flaky_rate": 0.3
+   },
+   "rows": [
+    {
+     "value": 0,
+     "Retry counter, k=3": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 2.989,
+      "attempts_per_job": 1.0142,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Retry counter, k=5": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 4.989,
+      "attempts_per_job": 1.0234,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Attribution (this system)": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 1.0,
+      "attempts_per_job": 1.0051,
+      "canary_attempts_per_1k_jobs": 5.15
+     }
+    },
+    {
+     "value": 2,
+     "Retry counter, k=3": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 1.51,
+      "fleet_crashes_per_poison_job": 2.882,
+      "attempts_per_job": 1.0448,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Retry counter, k=5": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 4.785,
+      "attempts_per_job": 1.0542,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Attribution (this system)": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 0.978,
+      "attempts_per_job": 1.0355,
+      "canary_attempts_per_1k_jobs": 11.65
+     }
+    },
+    {
+     "value": 4,
+     "Retry counter, k=3": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 6.03,
+      "fleet_crashes_per_poison_job": 2.72,
+      "attempts_per_job": 1.0787,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Retry counter, k=5": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 4.484,
+      "attempts_per_job": 1.0885,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Attribution (this system)": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 0.978,
+      "attempts_per_job": 1.0693,
+      "canary_attempts_per_1k_jobs": 18.3
+     }
+    },
+    {
+     "value": 6,
+     "Retry counter, k=3": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 9.54,
+      "fleet_crashes_per_poison_job": 2.667,
+      "attempts_per_job": 1.1107,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Retry counter, k=5": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.5,
+      "fleet_crashes_per_poison_job": 4.376,
+      "attempts_per_job": 1.121,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Attribution (this system)": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 0.978,
+      "attempts_per_job": 1.1007,
+      "canary_attempts_per_1k_jobs": 25.0
+     }
+    },
+    {
+     "value": 8,
+     "Retry counter, k=3": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 18.59,
+      "fleet_crashes_per_poison_job": 2.602,
+      "attempts_per_job": 1.1445,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Retry counter, k=5": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 1.0,
+      "fleet_crashes_per_poison_job": 4.269,
+      "attempts_per_job": 1.1559,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Attribution (this system)": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 0.978,
+      "attempts_per_job": 1.1343,
+      "canary_attempts_per_1k_jobs": 32.2
+     }
+    },
+    {
+     "value": 10,
+     "Retry counter, k=3": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 33.15,
+      "fleet_crashes_per_poison_job": 2.516,
+      "attempts_per_job": 1.1829,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Retry counter, k=5": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 1.51,
+      "fleet_crashes_per_poison_job": 4.14,
+      "attempts_per_job": 1.1959,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Attribution (this system)": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 0.968,
+      "attempts_per_job": 1.1717,
+      "canary_attempts_per_1k_jobs": 41.05
+     }
+    }
+   ]
+  },
+  "poison_q": {
+   "param": "poison_q",
+   "fixed": {
+    "poison_rate": 0.02
+   },
+   "rows": [
+    {
+     "value": 1.0,
+     "Retry counter, k=3": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 2.888,
+      "attempts_per_job": 1.0732,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Retry counter, k=5": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 4.815,
+      "attempts_per_job": 1.1115,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Attribution (this system)": {
+      "poison_recall": 1.0,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 0.995,
+      "attempts_per_job": 1.0354,
+      "canary_attempts_per_1k_jobs": 11.75
+     }
+    },
+    {
+     "value": 0.9,
+     "Retry counter, k=3": {
+      "poison_recall": 0.7467,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 2.355,
+      "attempts_per_job": 1.0676,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Retry counter, k=5": {
+      "poison_recall": 0.6005,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 3.569,
+      "attempts_per_job": 1.0948,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Attribution (this system)": {
+      "poison_recall": 0.8877,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 0.893,
+      "attempts_per_job": 1.0356,
+      "canary_attempts_per_1k_jobs": 11.95
+     }
+    },
+    {
+     "value": 0.75,
+     "Retry counter, k=3": {
+      "poison_recall": 0.4256,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 1.655,
+      "attempts_per_job": 1.06,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Retry counter, k=5": {
+      "poison_recall": 0.2689,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 2.211,
+      "attempts_per_job": 1.0743,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Attribution (this system)": {
+      "poison_recall": 0.7363,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 0.749,
+      "attempts_per_job": 1.0357,
+      "canary_attempts_per_1k_jobs": 12.05
+     }
+    },
+    {
+     "value": 0.5,
+     "Retry counter, k=3": {
+      "poison_recall": 0.1384,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 0.836,
+      "attempts_per_job": 1.0496,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Retry counter, k=5": {
+      "poison_recall": 0.0339,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 0.932,
+      "attempts_per_job": 1.0536,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Attribution (this system)": {
+      "poison_recall": 0.4595,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 0.48,
+      "attempts_per_job": 1.0359,
+      "canary_attempts_per_1k_jobs": 12.2
+     }
+    },
+    {
+     "value": 0.3,
+     "Retry counter, k=3": {
+      "poison_recall": 0.0287,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 0.399,
+      "attempts_per_job": 1.0427,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Retry counter, k=5": {
+      "poison_recall": 0.0026,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 0.405,
+      "attempts_per_job": 1.0433,
+      "canary_attempts_per_1k_jobs": 0.0
+     },
+     "Attribution (this system)": {
+      "poison_recall": 0.2533,
+      "innocent_quarantined_per_10k": 0.0,
+      "fleet_crashes_per_poison_job": 0.292,
+      "attempts_per_job": 1.0362,
+      "canary_attempts_per_1k_jobs": 12.55
+     }
+    }
+   ]
+  }
+ }
+}

@@ -3,7 +3,7 @@ import axios from "axios";
 import "./App.css";
 import Incidents from "./Incidents";
 
-const HANDLERS = ["logs.parse", "archive.scan", "telemetry.decode"];
+const HANDLERS = ["logs.parse", "archive.scan", "telemetry.decode", "images.thumbnail"];
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000";
 const API_KEY = import.meta.env.VITE_API_KEY || "";
@@ -293,6 +293,13 @@ export default function App() {
             <span className="pct">{stats ? stats.overall_pct : 0}%</span>
           </div>
         </div>
+
+        {stats?.canary_starved && (
+          <div className="status-line status-error">
+            {stats.canary_pending} suspect job(s) are waiting for the canary pool, but no canary worker is alive.
+            Start one: docker compose up -d worker-canary
+          </div>
+        )}
 
         <div className="blast-radius">
           <div className="metric">

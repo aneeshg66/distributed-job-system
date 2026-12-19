@@ -63,3 +63,46 @@ def test_archive_split_join_round_trip_without_decompressing():
 def test_telemetry_split_join_round_trip():
     data = samples.telemetry_file(readings=20)
     assert telemetry.join(telemetry.split(data)) == data
+
+
+MODES = ["spawn"] + (["fork"] if sandbox.FORK_AVAILABLE else [])
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_every_crash_kind_is_classified_the_same_in_each_mode(mode):
+    assert sandbox.run("logs.parse", samples.log_file(50), timeout_s=10, mem_mb=256, mode=mode).kind == "ok"
+    hang = sandbox.run("logs.parse", samples.poison_log_file(lines=50), timeout_s=1.5, mem_mb=256, mode=mode)
+    assert hang.signature == "timeout@handlers.logs:run"
+    bomb = sandbox.run("archive.scan", samples.zip_bomb(expanded_mb=300), timeout_s=20, mem_mb=150, mode=mode)
+    assert bomb.kind == "oom"
+    err = sandbox.run("telemetry.decode", b"NOPE", timeout_s=5, mem_mb=256, mode=mode)
+    assert err.signature == "error@handlers.telemetry:run[ValueError]"
+    killed = sandbox.run("logs.parse", samples.poison_log_file(lines=50), timeout_s=10, mem_mb=256,
+                         kill_after_s=0.3, mode=mode)
+    assert killed.kind == "killed"
+
+
+@pytest.mark.skipif(not sandbox.FORK_AVAILABLE, reason="fork server is Linux-only")
+def test_fork_server_survives_a_segfault_and_keeps_serving():
+    first = sandbox.run("telemetry.decode", samples.poison_telemetry_file(), timeout_s=5, mem_mb=256, mode="fork")
+    assert first.signature == "segv@handlers.telemetry:_read_blob"
+    for _ in range(20):  # many fast jobs: exercises the pid/exit lines arriving together
+        assert sandbox.run("telemetry.decode", samples.telemetry_file(10), timeout_s=5, mem_mb=256,
+                           mode="fork").kind == "ok"
+
+
+@pytest.mark.skipif(not sandbox.FORK_AVAILABLE, reason="fork server is Linux-only")
+def test_fork_server_restarts_when_handler_code_changes(monkeypatch):
+    sandbox.run("telemetry.decode", samples.telemetry_file(10), mode="fork")
+    first = sandbox._fork_server
+    monkeypatch.setattr(sandbox, "_code_version", lambda: first.version + 1)
+    sandbox.run("telemetry.decode", samples.telemetry_file(10), mode="fork")
+    assert sandbox._fork_server is not first
+
+
+def test_unmodified_pillow_thumbnailer_runs_out_of_memory_on_a_small_png():
+    bomb = samples.huge_png()
+    assert len(bomb) < 1024 * 1024  # under 1 MB on disk
+    out = sandbox.run("images.thumbnail", bomb, timeout_s=30, mem_mb=512)
+    assert out.kind == "oom"
+    assert out.signature.startswith("oom@")

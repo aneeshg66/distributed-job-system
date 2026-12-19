@@ -95,3 +95,32 @@ def test_known_weak_signature_does_not_quarantine():
     v = assess([Attempt("host-a", "killed", "killed@logs.parse")], BASELINES,
                known_poison_signatures=frozenset({"killed@logs.parse"}))
     assert v.action == "canary"
+
+
+def test_stack_crash_on_a_host_that_only_kills_jobs_is_still_strong_evidence():
+    # host-killer SIGKILLs 30% of its jobs, but almost never crashes inside handler code.
+    killer = {"host-killer": HostBaseline(attempts=200, crashes=60, stack_crashes=1)}
+    v = assess([Attempt("host-killer", "segv", SIG)], killer)
+    assert v.action == "canary"
+    # A traceless kill there is still treated as the host's fault.
+    assert assess([Attempt("host-killer", "killed", "killed@telemetry.decode")], killer).action == "retry"
+
+
+def test_host_that_produces_random_stack_crashes_still_discounts_them():
+    noisy = {"host-noisy": HostBaseline(attempts=200, crashes=60, stack_crashes=55)}
+    assert assess([Attempt("host-noisy", "segv", SIG)], noisy).action == "retry"
+
+
+def test_two_unrelated_stacks_are_not_enough_to_convict():
+    attempts = [Attempt("host-a", "segv", "segv@lib.native:frame1"),
+                Attempt("canary-1", "segv", "segv@lib.native:frame2", pool="canary")]
+    v = assess(attempts, BASELINES)
+    assert v.posterior >= 0.9 and v.action == "canary"
+
+
+def test_traceless_poison_is_convicted_by_repeated_canary_crashes():
+    attempts = [Attempt("host-a", "killed", "killed@archive.scan"),
+                Attempt("canary-1", "killed", "killed@archive.scan", pool="canary"),
+                Attempt("canary-1", "killed", "killed@archive.scan", pool="canary")]
+    v = assess(attempts, BASELINES)
+    assert v.action == "quarantine" and "in isolation" in v.reason

@@ -368,3 +368,33 @@ select {
 .kind-ok {
   color: #22c55e;
 }
+
+.release {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+button.secondary {
+  background: transparent;
+  border: 1px solid #334155;
+}
+
+.resolution-released {
+  background: #14532d;
+  color: #bbf7d0;
+}
+
+.resolution-fix_not_deployed {
+  background: #713f12;
+  color: #fde68a;
+}
+
+.resolution-open,
+.resolution-release_requested,
+.resolution-verifying {
+  background: #1e293b;
+  color: #cbd5e1;
+}

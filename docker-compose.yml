@@ -41,6 +41,7 @@ services:
       context: .
       dockerfile: manager/Dockerfile
     container_name: djs-manager
+    restart: unless-stopped
     env_file:
       - .env
     environment:
@@ -70,6 +71,7 @@ services:
       context: .
       dockerfile: manager/Dockerfile
     command: [ "python", "worker/worker.py" ]
+    restart: unless-stopped
     env_file:
       - .env
     environment: &worker-env
@@ -111,6 +113,7 @@ services:
   triage:
     image: djs-app
     command: [ "python", "-m", "triage.service" ]
+    restart: unless-stopped
     env_file:
       - .env
     # LLM provider keys (GROQ_API_KEY, GEMINI_API_KEY, ...) come from .env; see .env.example.

@@ -215,7 +215,11 @@ class OpenAICompatible:
         except requests.RequestException as e:
             raise ProviderError(f"{self.name}: {type(e).__name__}: {e}", cooldown_s=30) from e
         if res.status_code == 429:
-            raise ProviderError(f"{self.name}: rate limited", cooldown_s=_retry_after(res.headers, 60))
+            # A per-minute limit clears in seconds; an exhausted daily quota won't, and Gemini
+            # sends no Retry-After for it. Back off for an hour instead of retrying each minute.
+            daily = "quota" in res.text.lower() or "per day" in res.text.lower()
+            raise ProviderError(f"{self.name}: {'daily quota exhausted' if daily else 'rate limited'}",
+                                cooldown_s=_retry_after(res.headers, 3600 if daily else 60))
         if res.status_code in (401, 403):
             raise ProviderError(f"{self.name}: HTTP {res.status_code} (bad or missing key)", permanent=True)
         if res.status_code == 402:

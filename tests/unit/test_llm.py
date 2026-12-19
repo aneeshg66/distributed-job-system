@@ -310,3 +310,12 @@ def test_groq_request_fits_its_per_minute_limit():
     body = sent["body"]
     assert body["max_tokens"] == 2500
     assert len(json.dumps(body)) // 4 + body["max_tokens"] < 8000
+
+
+def test_exhausted_daily_quota_backs_off_for_an_hour():
+    body = {"error": {"code": 429, "message": "You exceeded your current quota. Quota exceeded for metric: "
+                                              "generate_content_free_tier_requests"}}
+    p = OpenAICompatible("gemini", "https://x/v1", "m", "k", post=lambda *a, **k: FakeResponse(429, body))
+    with pytest.raises(ProviderError) as e:
+        p.complete("s", HISTORY, TOOLS, 100)
+    assert e.value.cooldown_s == 3600 and "daily quota" in str(e.value)

@@ -6,6 +6,7 @@ import io
 import random
 import struct
 import zipfile
+import zlib
 
 from handlers import telemetry
 
@@ -76,5 +77,29 @@ def poison_telemetry_file(readings: int = 500, seed: int = 0) -> bytes:
     return telemetry.join(units)
 
 
-GOOD = {"logs.parse": log_file, "archive.scan": archive_file, "telemetry.decode": telemetry_file}
-POISON = {"logs.parse": poison_log_file, "archive.scan": zip_bomb, "telemetry.decode": poison_telemetry_file}
+def _png(width: int, height: int, row) -> bytes:
+    """A valid RGBA PNG built row by row, so a huge image is never held in memory."""
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    comp = zlib.compressobj(9)
+    idat = b"".join(comp.compress(b"\x00" + row(y)) for y in range(height)) + comp.flush()
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+
+
+def image_file(size: int = 640, seed: int = 0) -> bytes:
+    rng = random.Random(seed)
+    r, g, b = rng.randrange(256), rng.randrange(256), rng.randrange(256)
+    return _png(size, size * 3 // 4, lambda y: bytes((r, (g + y) % 256, b, 255)) * size)
+
+
+def huge_png(side: int = 13000) -> bytes:
+    """~640 KB on disk, ~645 MB decoded: under Pillow's bomb error threshold, so it only warns."""
+    blank = b"\x00" * (side * 4)
+    return _png(side, side, lambda y: blank)
+
+
+GOOD = {"logs.parse": log_file, "archive.scan": archive_file, "telemetry.decode": telemetry_file,
+        "images.thumbnail": image_file}
+POISON = {"logs.parse": poison_log_file, "archive.scan": zip_bomb, "telemetry.decode": poison_telemetry_file,
+          "images.thumbnail": huge_png}

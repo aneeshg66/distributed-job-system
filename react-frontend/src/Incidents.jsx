@@ -16,6 +16,48 @@ const formatBytes = (n) => {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 };
 
+const RESOLUTION_LABEL = {
+  open: "open",
+  release_requested: "release requested",
+  verifying: "verifying fix…",
+  released: "released",
+  fix_not_deployed: "fix not deployed",
+};
+
+function ReleaseControls({ api, detail }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const release = async (force) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.post(`/incidents/${detail.job_id}/release`, { force });
+    } catch (err) {
+      setError(err.response?.data?.detail || "Release failed");
+    }
+    setBusy(false);
+  };
+  const state = detail.resolution;
+  const canRelease = state === "open" || state === "fix_not_deployed";
+  return (
+    <div className="release">
+      <span className={`badge resolution-${state}`}>{RESOLUTION_LABEL[state] || state}</span>
+      {canRelease && detail.regression_test && (
+        <button disabled={busy} onClick={() => release(false)} title="Runs the regression test against the deployed code first">
+          Fix deployed? Verify and release
+        </button>
+      )}
+      {canRelease && (
+        <button className="secondary" disabled={busy} onClick={() => release(true)}>
+          Release without verifying
+        </button>
+      )}
+      {detail.resolution_note && <span className="muted"> {detail.resolution_note.slice(0, 200)}</span>}
+      {error && <span className="status-error"> {error}</span>}
+    </div>
+  );
+}
+
 function IncidentDetail({ api, jobId }) {
   const [detail, setDetail] = useState(null);
 
@@ -37,6 +79,7 @@ function IncidentDetail({ api, jobId }) {
 
   return (
     <div className="incident-detail">
+      <ReleaseControls api={api} detail={detail} />
       <h4>Why job {detail.job_id} was quarantined</h4>
       <p>{detail.reason}</p>
       <table className="attempts-table">
@@ -123,7 +166,7 @@ export default function Incidents({ api }) {
         <table>
           <thead>
             <tr>
-              <th>Job</th><th>Handler</th><th>Signature</th><th>P(poison)</th><th>Triage</th><th>Repro</th><th>Summary</th>
+              <th>Job</th><th>Handler</th><th>Signature</th><th>P(poison)</th><th>Triage</th><th>Status</th><th>Repro</th><th>Summary</th>
             </tr>
           </thead>
           <tbody>
@@ -134,6 +177,7 @@ export default function Incidents({ api }) {
                 <td className="mono">{i.signature || "-"}</td>
                 <td>{i.poison_p?.toFixed(2)}</td>
                 <td>{i.triage_status}</td>
+                <td>{RESOLUTION_LABEL[i.resolution] || i.resolution}</td>
                 <td>{i.minimized_size != null ? `${formatBytes(i.original_size)} → ${formatBytes(i.minimized_size)}` : "-"}</td>
                 <td className="summary-cell">{i.summary || (i.duplicate_of ? `copy of job ${i.duplicate_of}` : "-")}</td>
               </tr>

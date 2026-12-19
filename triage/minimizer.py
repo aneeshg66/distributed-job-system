@@ -10,6 +10,11 @@ can't drift onto a different bug.
 Every probe is a real execution in the sandbox, so the search has a budget on
 probes and on wall-clock time; when it runs out the smallest failing input
 found so far is returned.
+
+Intermittent crashes: the original input is run twice first. If it doesn't
+crash both times, every candidate gets up to `flaky_repeats` runs and counts
+as failing if any of them crashes, so one lucky run can't send ddmin the
+wrong way.
 """
 import hashlib
 import time
@@ -29,6 +34,7 @@ class MinimizeResult:
     exhausted_budget: bool
     signature: str | None = None
     kind: str | None = None
+    flaky: bool = False
 
     @property
     def reduction(self) -> float:
@@ -45,20 +51,23 @@ class _Oracle:
         self.timeout_s, self.mem_mb = timeout_s, mem_mb
         self.max_probes, self.deadline = max_probes, deadline
         self.probes = 0
+        self.repeats = 1
         self._cache: dict[str, bool] = {}
         self._run = run
 
-    def __call__(self, payload: bytes) -> bool:
-        key = hashlib.sha256(payload).hexdigest()
-        if key in self._cache:
-            return self._cache[key]
+    def probe(self, payload: bytes) -> bool:
+        """One uncached run."""
         if self.probes >= self.max_probes or time.monotonic() > self.deadline:
             raise _Budget
         self.probes += 1
         out = self._run(self.handler, payload, timeout_s=self.timeout_s, mem_mb=self.mem_mb)
-        hit = out.kind == self.kind and out.signature == self.signature
-        self._cache[key] = hit
-        return hit
+        return out.kind == self.kind and out.signature == self.signature
+
+    def __call__(self, payload: bytes) -> bool:
+        key = hashlib.sha256(payload).hexdigest()
+        if key not in self._cache:
+            self._cache[key] = any(self.probe(payload) for _ in range(self.repeats))
+        return self._cache[key]
 
 
 def ddmin(units: list, fails) -> list:
@@ -89,7 +98,8 @@ def ddmin(units: list, fails) -> list:
 
 
 def minimize(handler: str, payload: bytes, kind: str, signature: str, timeout_s: float = 2.0,
-             mem_mb: int = 256, max_probes: int = 150, budget_s: float = 180.0, run=sandbox.run) -> MinimizeResult:
+             mem_mb: int = 256, max_probes: int = 150, budget_s: float = 180.0, run=sandbox.run,
+             flaky_repeats: int = 3) -> MinimizeResult:
     module = load(handler)
     start = time.monotonic()
     oracle = _Oracle(handler, kind, signature, timeout_s, mem_mb, max_probes, start + budget_s, run)
@@ -97,11 +107,14 @@ def minimize(handler: str, payload: bytes, kind: str, signature: str, timeout_s:
 
     def finish(reproduced, exhausted):
         return MinimizeResult(reproduced, best, len(payload), oracle.probes, round(time.monotonic() - start, 2),
-                              exhausted, signature, kind)
+                              exhausted, signature, kind, oracle.repeats > 1)
 
     try:
-        if not oracle(payload):
-            return finish(False, False)
+        hits = [oracle.probe(payload) for _ in range(2)]
+        if not all(hits):
+            oracle.repeats = flaky_repeats
+            if not any(hits) and not any(oracle.probe(payload) for _ in range(flaky_repeats - 1)):
+                return finish(False, False)
         units = module.split(payload)
 
         def fails_units(candidate):

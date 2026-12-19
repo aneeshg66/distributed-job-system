@@ -22,8 +22,8 @@ def _frames(tb) -> list[str]:
     return [f"{f.filename}:{f.lineno}:{f.name}" for f in reversed(traceback.extract_tb(tb))]
 
 
-def main() -> int:
-    handler, payload_path, result_path, hang_dump_s, mem_mb = sys.argv[1:6]
+def execute(handler: str, payload_path: str, result_path: str, hang_dump_s: float, mem_mb: int) -> int:
+    """Run one job in the current process (a fresh interpreter or a forked child) and return its exit code."""
     faulthandler.enable()
     if hasattr(signal, "SIGUSR1"):
         faulthandler.register(signal.SIGUSR1, all_threads=False)
@@ -53,6 +53,11 @@ def main() -> int:
     with open(result_path, "w") as f:
         json.dump(out, f, default=str)
     return code
+
+
+def main() -> int:
+    handler, payload_path, result_path, hang_dump_s, mem_mb = sys.argv[1:6]
+    return execute(handler, payload_path, result_path, float(hang_dump_s), int(mem_mb))
 
 
 if __name__ == "__main__":

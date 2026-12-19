@@ -115,6 +115,7 @@ class AgentResult:
     turns: int
     transcript_notes: list[str] = field(default_factory=list)
     provider_calls: dict[str, int] = field(default_factory=dict)
+    deferred: bool = False  # no provider could take the turn (quota/outage): try again later
 
 
 def _short_frame(frame: str) -> str:
@@ -178,8 +179,8 @@ def _failure_messages(junit_xml: Path) -> list[str]:
     return [f.get("message") or "" for f in root.iter("failure")]
 
 
-def verify_regression_test(test_code: str, signature: str, timeout_s: float = 120) -> tuple[bool, str]:
-    """True if the test fails on current code with an assertion naming the incident's signature."""
+def _run_pytest(test_code: str, timeout_s: float) -> tuple[int | None, str, list[str]]:
+    """Run one test file against the code in this checkout: (exit code or None on timeout, output, failure messages)."""
     with tempfile.TemporaryDirectory(prefix="djs-regression-") as tmp:
         path = Path(tmp) / "test_regression.py"
         report = Path(tmp) / "report.xml"
@@ -193,11 +194,24 @@ def verify_regression_test(test_code: str, signature: str, timeout_s: float = 12
                 cwd=tmp, env=env, capture_output=True, text=True, timeout=timeout_s,
             )
         except subprocess.TimeoutExpired:
-            return False, f"pytest did not finish within {timeout_s}s; the test must bound its own runtime via sandbox.run"
-        output = (proc.stdout + proc.stderr)[-1500:]
-        if proc.returncode != 1:
-            return False, f"pytest exit code {proc.returncode} (need 1 = a test failed).\n{output}"
+            return None, f"pytest did not finish within {timeout_s}s", []
         messages = _failure_messages(report) if report.exists() else []
+        return proc.returncode, (proc.stdout + proc.stderr)[-1500:], messages
+
+
+def fix_is_deployed(test_code: str, timeout_s: float = 120) -> tuple[bool, str]:
+    """True if the incident's regression test passes on the code deployed here."""
+    code, output, _ = _run_pytest(test_code, timeout_s)
+    return code == 0, output
+
+
+def verify_regression_test(test_code: str, signature: str, timeout_s: float = 120) -> tuple[bool, str]:
+    """True if the test fails on current code with an assertion naming the incident's signature."""
+    code, output, messages = _run_pytest(test_code, timeout_s)
+    if code is None:
+        return False, f"{output}; the test must bound its own runtime via sandbox.run"
+    if code != 1:
+        return False, f"pytest exit code {code} (need 1 = a test failed).\n{output}"
     if not any(signature in m for m in messages):
         got = "; ".join(m[:200] for m in messages) or "no assertion message"
         return False, (f"The test failed, but its assertion message does not contain {signature} (got: {got}). "
@@ -259,17 +273,17 @@ class TriageAgent:
         # The router lives across incidents (its cooldowns are real); report only this run's share.
         events_before, calls_before = len(self.llm.events), dict(self.llm.calls)
 
-        def result(report=None, test=None, verified=False, turn=0):
+        def result(report=None, test=None, verified=False, turn=0, deferred=False):
             notes = state["notes"] + self.llm.events[events_before:]
             calls = {k: v - calls_before.get(k, 0) for k, v in self.llm.calls.items() if v - calls_before.get(k, 0)}
-            return AgentResult(report, test, verified, state["runs"], turn, notes, calls)
+            return AgentResult(report, test, verified, state["runs"], turn, notes, calls, deferred)
 
         for turn in range(1, MAX_TURNS + 1):
             try:
                 reply = self.llm.complete(SYSTEM, messages, TOOLS)
             except llm_mod.AllProvidersUnavailable as e:
                 state["notes"].append(f"no LLM provider available: {e}")
-                return result(turn=turn)
+                return result(turn=turn, deferred=True)
             if reply.stop == "refusal":
                 state["notes"].append(f"{reply.provider}: model declined")
                 return result(turn=turn)

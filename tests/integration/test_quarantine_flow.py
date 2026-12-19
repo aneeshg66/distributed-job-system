@@ -167,3 +167,95 @@ def test_two_different_poisons_on_one_host_do_not_clear_each_other(client):
     assert report(client, w1, j1, "segv", SIG).json()["action"] == "canary"
     # The first crash is already pinned on its own job, so it is not evidence of a bad host.
     assert report(client, w2, j2, "timeout", "timeout@handlers.logs:run").json()["action"] == "canary"
+
+
+def _quarantine(client, data=b"poison-1"):
+    job_id = submit(client, data)["job_id"]
+    fleet, canary = register(client, "host-a"), register(client, "canary-1", "canary")
+    report(client, fleet, claim(client, fleet), "segv", SIG)
+    report(client, canary, claim(client, canary, "canary"), "segv", SIG)
+    assert status_of(client, job_id)["status"] == "quarantined"
+    return job_id
+
+
+def test_release_needs_a_test_or_force(client):
+    job_id = _quarantine(client)
+    assert client.post(f"/incidents/{job_id}/release").status_code == 409  # no regression test yet
+    r = client.post(f"/incidents/{job_id}/release", json={"force": True}).json()
+    assert r["released_jobs"] == [job_id]
+    row = status_of(client, job_id)
+    assert row["status"] == "pending" and row["pool"] == "main"
+    assert client.get(f"/incidents/{job_id}").json()["resolution"] == "released"
+    assert client.post(f"/incidents/{job_id}/release", json={"force": True}).status_code == 409
+
+
+def test_released_job_starts_with_a_clean_slate(client):
+    job_id = _quarantine(client)
+    client.post(f"/incidents/{job_id}/release", json={"force": True})
+    w = register(client, "host-b")
+    job = claim(client, w)
+    assert job["job_id"] == job_id and job["attempt"] == 3
+    # Fixed code: it succeeds, and the two pre-release crashes don't count against it.
+    assert report(client, w, job, "ok").json()["action"] == "complete"
+
+
+def test_crash_after_release_reopens_the_incident(client):
+    job_id = _quarantine(client)
+    client.post(f"/incidents/{job_id}/release", json={"force": True})
+    w = register(client, "host-b")
+    # The released signature is no longer "known poison", so the fix gets a fair, isolated re-test.
+    assert report(client, w, claim(client, w), "segv", SIG).json()["action"] == "canary"
+    canary = register(client, "canary-1", "canary")
+    assert report(client, canary, claim(client, canary, "canary"), "segv", SIG).json()["action"] == "quarantine"
+    assert client.get(f"/incidents/{job_id}").json()["resolution"] == "open"
+
+
+def test_verified_release_requeues_every_job_held_for_the_bug(client):
+    job_id = _quarantine(client)
+    dup = submit(client, b"poison-1")["job_id"]  # identical copy, blocked at admission
+    other = submit(client, b"poison-2")["job_id"]  # different file, same crash
+    w = register(client, "host-b")
+    report(client, w, claim(client, w), "segv", SIG)
+    assert status_of(client, other)["status"] == "quarantined"
+    client.post(f"/triage/{job_id}", json={"regression_test": "def test_x(): pass", "test_verified": True})
+
+    assert client.post(f"/incidents/{job_id}/release").json()["resolution"] == "release_requested"
+    lease = client.post("/triage/release/claim").json()
+    assert lease["job_id"] == job_id and lease["regression_test"]
+    assert client.post("/triage/release/claim").json() == {}  # leased
+
+    r = client.post(f"/triage/{job_id}/release-result", json={"deployed": True}).json()
+    assert sorted(r["released_jobs"]) == sorted([job_id, dup, other])
+    assert {status_of(client, i)["status"] for i in (job_id, dup, other)} == {"pending"}
+
+
+def test_failed_verification_keeps_jobs_quarantined(client):
+    job_id = _quarantine(client)
+    client.post(f"/triage/{job_id}", json={"regression_test": "def test_x(): assert False"})
+    client.post(f"/incidents/{job_id}/release")
+    client.post("/triage/release/claim")
+    r = client.post(f"/triage/{job_id}/release-result", json={"deployed": False, "output": "1 failed"}).json()
+    assert r["released_jobs"] == []
+    inc = client.get(f"/incidents/{job_id}").json()
+    assert inc["resolution"] == "fix_not_deployed" and "1 failed" in inc["resolution_note"]
+    assert status_of(client, job_id)["status"] == "quarantined"
+
+
+def test_suspects_waiting_without_a_canary_worker_are_reported(client):
+    submit(client, b"poison")
+    w = register(client, "host-a")
+    assert report(client, w, claim(client, w), "segv", SIG).json()["action"] == "canary"
+    stats = client.get("/stats").json()
+    assert stats["canary_pending"] == 1 and stats["canary_workers_alive"] == 0 and stats["canary_starved"]
+    register(client, "canary-1", "canary")
+    stats = client.get("/stats").json()
+    assert stats["canary_workers_alive"] == 1 and not stats["canary_starved"]
+
+
+def test_deferred_triage_is_not_claimed_before_its_retry_time(client):
+    job_id = _quarantine(client)
+    assert client.post("/triage/claim").json()["job_id"] == job_id
+    client.post(f"/triage/{job_id}", json={"triage_status": "pending", "retry_after_s": 3600})
+    assert client.post("/triage/claim").json() == {}
+    client.post(f"/triage/{job_id}", json={"retry_after_s": 0})
+    assert client.post("/triage/claim").json()["job_id"] == job_id

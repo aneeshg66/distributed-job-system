@@ -85,6 +85,14 @@ CREATE TABLE IF NOT EXISTS incidents (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS incidents_signature ON incidents (signature);
+-- Release lifecycle: open -> release_requested -> verifying -> released | fix_not_deployed
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS resolution TEXT NOT NULL DEFAULT 'open';
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS resolution_note TEXT;
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ;
+-- Triage deferred (e.g. every LLM provider out of quota) is not claimed again before this.
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS retry_after TIMESTAMPTZ;
+-- Attempts before a release are about the old code; attribution only reads later ones.
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS released_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS worker_logs (
     id SERIAL PRIMARY KEY,

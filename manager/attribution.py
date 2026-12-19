@@ -14,7 +14,10 @@ q is P(crash | poison) (< 1 so flaky poison still converges) and p_h is host
 h's background crash rate, measured from *other* jobs over a recent window
 (Beta-smoothed, so a new host starts near the fleet prior). A crash on a
 healthy host is strong evidence; a crash on a host where everything crashes is
-almost none. Two more rules:
+almost none. p_h is matched to the kind of crash: a crash that dies at a
+frame in handler code is compared with how often that host produces crashes
+*with a stack*, so a host that keeps SIGKILLing jobs doesn't discount a
+segfault inside the parser. Two more rules:
 
     * a crash whose stack signature matches an earlier crash of the same job
       multiplies the odds by signature_lr: random infra faults don't keep
@@ -23,6 +26,10 @@ almost none. Two more rules:
     * a crash flagged infra_suspected carries no evidence at all: it left no
       stack, and other jobs on the same host died the same traceless way at
       the same moment (the manager decides this; see _host_burst).
+
+Quarantine also needs confirmation: two crashes with the same stack, or
+repeated crashes on the canary pool. Two unrelated host faults can push the
+odds high, but they don't crash the same way twice.
 
 The result picks the job's next step: finish, retry on the fleet, re-run on the
 isolated canary pool, quarantine, or fail.
@@ -41,7 +48,7 @@ class Config:
     beta: float = 19.0
     suspect_p: float = 0.1
     quarantine_p: float = 0.9
-    min_crashes: int = 2
+    min_canary_crashes: int = 2
     max_attempts: int = 5
 
 
@@ -60,9 +67,11 @@ class HostBaseline:
 
     attempts: int = 0
     crashes: int = 0
+    stack_crashes: int | None = None  # crashes with a stack signature; None = unknown, use all crashes
 
-    def crash_rate(self, cfg: Config) -> float:
-        rate = (self.crashes + cfg.alpha) / (self.attempts + cfg.alpha + cfg.beta)
+    def crash_rate(self, cfg: Config, stack: bool = False) -> float:
+        crashes = self.stack_crashes if stack and self.stack_crashes is not None else self.crashes
+        rate = (crashes + cfg.alpha) / (self.attempts + cfg.alpha + cfg.beta)
         return min(max(rate, 0.001), 0.95)
 
 
@@ -98,7 +107,8 @@ def _posterior(attempts: list[Attempt], baselines: dict[str, HostBaseline], cfg:
     evidence = []
     seen_signatures = set()
     for i, a in enumerate(attempts, start=1):
-        p_h = baselines.get(a.host, HostBaseline()).crash_rate(cfg)
+        stack = a.kind in CRASH_KINDS and is_stack_signature(a.signature)
+        p_h = baselines.get(a.host, HostBaseline()).crash_rate(cfg, stack=stack)
         if a.kind == "ok":
             lr, note = (1 - cfg.q) / (1 - p_h), f"succeeded on {a.host}"
         elif a.kind not in CRASH_KINDS:
@@ -139,8 +149,16 @@ def assess(attempts: list[Attempt], baselines: dict[str, HostBaseline], cfg: Con
     if (is_stack_signature(last.signature) and last.signature in known_poison_signatures
             and not last.infra_suspected):
         return verdict("quarantine", f"crash matches already-quarantined signature {last.signature}")
-    if posterior >= cfg.quarantine_p and crashes >= cfg.min_crashes:
-        return verdict("quarantine", f"P(poison) = {posterior:.2f} after {crashes} crashes")
+    # A high posterior is not enough on its own: poison crashes the same way every
+    # time. Convict on two crashes with the same stack, or repeated crashes in the
+    # controlled canary pool; otherwise keep testing it on the canary.
+    evidential = [a for a in attempts if a.kind in CRASH_KINDS and not a.infra_suspected]
+    stacks = [a.signature for a in evidential if is_stack_signature(a.signature)]
+    matching_stacks = len(stacks) != len(set(stacks))
+    canary_crashes = sum(1 for a in evidential if a.pool == "canary")
+    if posterior >= cfg.quarantine_p and (matching_stacks or canary_crashes >= cfg.min_canary_crashes):
+        how = "the same stack twice" if matching_stacks else f"{canary_crashes} crashes in isolation"
+        return verdict("quarantine", f"P(poison) = {posterior:.2f} after {crashes} crashes ({how})")
     if len(attempts) >= cfg.max_attempts:
         return verdict("quarantine", f"attempt limit {cfg.max_attempts} reached (P(poison) = {posterior:.2f})")
     if posterior >= cfg.suspect_p:

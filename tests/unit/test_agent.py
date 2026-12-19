@@ -131,7 +131,7 @@ def test_refusal_ends_without_report():
 def test_no_provider_available_ends_cleanly():
     llm = FakeLLM([AllProvidersUnavailable("all providers rate limited")])
     result = TriageAgent(llm, run=_fake_run).investigate(INCIDENT)
-    assert result.report is None
+    assert result.report is None and result.deferred
     assert any("rate limited" in n for n in result.transcript_notes)
 
 
@@ -190,3 +190,14 @@ def test_verifier_ignores_signatures_in_comments():
     ok, output = verify_regression_test(sneaky, "segv@handlers.telemetry:_read_blob")
     assert not ok
     assert "telemetry.decode" in output  # tells the model the valid handler names
+
+
+def test_fix_is_deployed_runs_the_test_against_current_code():
+    from triage.agent import fix_is_deployed
+
+    assert fix_is_deployed("def test_ok():\n    assert True\n")[0]
+    deployed, output = fix_is_deployed(
+        "from common import sandbox\n"
+        "def test_repro():\n"
+        "    assert sandbox.run('telemetry.decode', b'NOPE', timeout_s=5, mem_mb=256).kind == 'ok'\n")
+    assert not deployed and "1 failed" in output

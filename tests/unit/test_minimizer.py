@@ -53,3 +53,25 @@ def test_minimize_respects_probe_budget():
     assert r.exhausted_budget
     assert r.probes == 5
     assert len(r.payload) < r.original_size
+
+
+def test_flaky_crash_is_still_minimized():
+    import random
+    rng = random.Random(0)
+
+    def flaky_run(handler, payload, timeout_s, mem_mb):
+        if b"a" * 20 in payload and rng.random() < 0.5:  # crashes only half the time
+            return Outcome(kind="timeout", signature="timeout@handlers.logs:run")
+        return Outcome(kind="ok")
+
+    r = minimize("logs.parse", samples.poison_log_file(lines=200), "timeout", "timeout@handlers.logs:run",
+                 run=flaky_run, flaky_repeats=6, max_probes=2000)
+    assert r.reproduced and r.flaky
+    assert len(r.payload) < 100
+
+
+def test_deterministic_crash_costs_one_extra_probe_at_most():
+    r = minimize("logs.parse", samples.poison_log_file(lines=500), "timeout", "timeout@handlers.logs:run",
+                 run=_fake_run)
+    assert not r.flaky
+    assert r.payload == b"a" * 20

@@ -21,7 +21,7 @@ import logging
 import secrets
 import socket
 from collections import Counter as TallyCounter, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from common.debug import _dbg
 from handlers import REGISTRY as HANDLERS
 from manager import attribution
@@ -64,6 +64,7 @@ JOB_MEM_MB = int(os.getenv("JOB_MEM_MB", "512"))
 BASELINE_WINDOW_S = int(os.getenv("BASELINE_WINDOW_S", "3600"))
 INFRA_WINDOW_S = int(os.getenv("INFRA_WINDOW_S", "5"))
 TRIAGE_LEASE_S = int(os.getenv("TRIAGE_LEASE_S", "900"))
+ATTEMPT_RETENTION_DAYS = int(os.getenv("ATTEMPT_RETENTION_DAYS", "30"))
 ATTRIBUTION = attribution.Config(
     max_attempts=int(os.getenv("MAX_ATTEMPTS", "5")),
     quarantine_p=float(os.getenv("QUARANTINE_P", "0.9")),
@@ -94,6 +95,8 @@ job_completed_total = Counter("djs_jobs_completed_total", "Total jobs completed"
 worker_count = Gauge("djs_worker_count", "Current worker count", ["state"])
 attempts_total = Counter("djs_job_attempts_total", "Job attempts by outcome", ["kind", "pool"])
 verdicts_total = Counter("djs_verdicts_total", "Attribution decisions", ["action"])
+canary_backlog = Gauge("djs_canary_backlog", "Suspect jobs waiting for the canary pool")
+canary_workers = Gauge("djs_canary_workers_alive", "Canary workers with a fresh heartbeat")
 
 
 class JobCreate(BaseModel):
@@ -144,7 +147,8 @@ class HeartbeatPayload(BaseModel):
 
 
 class TriageUpdate(BaseModel):
-    triage_status: Literal["running", "done", "error"] | None = None
+    triage_status: Literal["pending", "running", "done", "error"] | None = None
+    retry_after_s: int | None = Field(None, ge=0, description="With pending: don't claim again for this long")
     reproduced: bool | None = None
     original_size: int | None = None
     minimized_payload_b64: str | None = None
@@ -500,7 +504,9 @@ async def _host_baselines(conn, hosts: list[str], job_id: int) -> dict[str, attr
     # look unreliable, and its next victim would be waved through as "host noise".
     rows = await conn.fetch(
         f"""
-        SELECT host, COUNT(*) AS attempts, COUNT(*) FILTER (WHERE kind = ANY($3::text[])) AS crashes
+        SELECT host, COUNT(*) AS attempts, COUNT(*) FILTER (WHERE kind = ANY($3::text[])) AS crashes,
+               COUNT(*) FILTER (WHERE kind = ANY($3::text[]) AND split_part(signature, '@', 2) LIKE '%:%')
+                   AS stack_crashes
         FROM job_attempts
         WHERE host = ANY($1::text[]) AND job_id <> $2
           AND created_at > NOW() - make_interval(secs => $4)
@@ -509,7 +515,7 @@ async def _host_baselines(conn, hosts: list[str], job_id: int) -> dict[str, attr
         """,
         hosts, job_id, CRASH_KINDS, BASELINE_WINDOW_S,
     )
-    return {r["host"]: attribution.HostBaseline(r["attempts"], r["crashes"]) for r in rows}
+    return {r["host"]: attribution.HostBaseline(r["attempts"], r["crashes"], r["stack_crashes"]) for r in rows}
 
 
 async def _record_attempt(conn, job, host: str, kind: str, *, signature=None, exit_code=None, duration_ms=None,
@@ -532,15 +538,24 @@ async def _record_attempt(conn, job, host: str, kind: str, *, signature=None, ex
         job_id, attempt_no, job["worker_id"], host, job["pool"], kind, signature, exit_code,
         peak_rss_mb, duration_ms, error, json.dumps(list(stack)), infra,
     )
+    # A released job starts over: attempts against the old code say nothing about the new.
     history = await conn.fetch(
-        "SELECT host, kind, signature, infra_suspected, pool FROM job_attempts WHERE job_id = $1 ORDER BY attempt",
+        """
+        SELECT a.host, a.kind, a.signature, a.infra_suspected, a.pool FROM job_attempts a JOIN jobs j ON j.id = a.job_id
+        WHERE a.job_id = $1 AND (j.released_at IS NULL OR a.created_at > j.released_at)
+        ORDER BY a.attempt
+        """,
         job_id,
     )
     attempts = [attribution.Attempt(r["host"], r["kind"], r["signature"], r["infra_suspected"], r["pool"]) for r in history]
     baselines = await _host_baselines(conn, sorted({a.host for a in attempts}), job_id)
     known = frozenset(
         r["signature"] for r in await conn.fetch(
-            "SELECT DISTINCT signature FROM incidents WHERE signature IS NOT NULL AND job_id <> $1", job_id
+            """
+            SELECT DISTINCT signature FROM incidents
+            WHERE signature IS NOT NULL AND job_id <> $1 AND resolution <> 'released'
+            """,
+            job_id,
         )
     )
     verdict = attribution.assess(attempts, baselines, ATTRIBUTION, known)
@@ -573,7 +588,16 @@ async def _record_attempt(conn, job, host: str, kind: str, *, signature=None, ex
         await conn.execute(
             """
             INSERT INTO incidents (job_id, handler, kind, signature, reason, poison_p, evidence)
-            VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (job_id) DO NOTHING
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            ON CONFLICT (job_id) DO UPDATE SET
+                -- Quarantined again after a release: the fix didn't hold. Re-open, and
+                -- re-triage only if it now fails differently.
+                resolution = 'open', resolution_note = 'quarantined again after release', resolved_at = NULL,
+                reason = EXCLUDED.reason, poison_p = EXCLUDED.poison_p, evidence = EXCLUDED.evidence,
+                kind = EXCLUDED.kind,
+                triage_status = CASE WHEN incidents.signature IS DISTINCT FROM EXCLUDED.signature
+                                     THEN 'pending' ELSE incidents.triage_status END,
+                signature = EXCLUDED.signature, updated_at = NOW()
             """,
             job_id, job["handler"], kind, signature, verdict.reason, verdict.posterior,
             json.dumps([e.__dict__ for e in verdict.evidence]),
@@ -646,11 +670,38 @@ async def _reap_lost_workers():
         await _enqueue(job_id, pool)
 
 
+async def _check_canary_and_retention(last_purge: float) -> float:
+    conn = await get_conn()
+    try:
+        health = await _canary_health(conn)
+        if health["canary_starved"]:
+            logger.warning("%d suspect job(s) waiting for the canary pool, but no canary worker is alive",
+                           health["canary_pending"])
+        if time.monotonic() - last_purge < 3600:
+            return last_purge
+        # Attempt history is only needed for recent host baselines and for incidents,
+        # whose evidence is kept for as long as the incident exists.
+        deleted = await conn.execute(
+            """
+            DELETE FROM job_attempts
+            WHERE created_at < NOW() - make_interval(days => $1)
+              AND job_id NOT IN (SELECT job_id FROM incidents)
+            """,
+            ATTEMPT_RETENTION_DAYS,
+        )
+        logger.info("retention: %s attempt rows older than %d days", deleted, ATTEMPT_RETENTION_DAYS)
+        return time.monotonic()
+    finally:
+        await release_conn(conn)
+
+
 async def _reaper_loop():
+    last_purge = 0.0
     while True:
         await asyncio_sleep(REAPER_INTERVAL_S)
         try:
             await _reap_lost_workers()
+            last_purge = await _check_canary_and_retention(last_purge)
         except Exception as e:
             logger.warning("Reaper error: %s", e)
 
@@ -851,7 +902,7 @@ async def get_worker_logs(limit: int = 50, _: None = Depends(require_admin_key))
 _INCIDENT_SUMMARY_COLS = """
     i.job_id, i.handler, i.kind, i.signature, i.reason, i.poison_p, i.triage_status, i.duplicate_of,
     i.reproduced, i.original_size, i.minimized_size, i.minimizer_probes, i.test_verified,
-    i.report->>'summary' AS summary, i.created_at, i.updated_at
+    i.report->>'summary' AS summary, i.resolution, i.resolution_note, i.resolved_at, i.created_at, i.updated_at
 """
 
 
@@ -919,7 +970,7 @@ async def claim_incident(_: None = Depends(require_worker_key)):
             UPDATE incidents SET triage_status = 'running', updated_at = NOW()
             WHERE job_id = (
                 SELECT job_id FROM incidents
-                WHERE triage_status = 'pending'
+                WHERE (triage_status = 'pending' AND (retry_after IS NULL OR retry_after <= NOW()))
                    OR (triage_status = 'running' AND updated_at < NOW() - make_interval(secs => $1))
                 ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1
             )
@@ -941,6 +992,8 @@ async def update_incident(job_id: int, update: TriageUpdate, _: None = Depends(r
         fields["minimized_payload"] = base64.b64decode(fields.pop("minimized_payload_b64"))
     if "report" in fields:
         fields["report"] = json.dumps(fields["report"])
+    if "retry_after_s" in fields:
+        fields["retry_after"] = datetime.now(timezone.utc) + timedelta(seconds=fields.pop("retry_after_s"))
     if not fields:
         return {"ok": True}
     cols = list(fields)
@@ -956,6 +1009,122 @@ async def update_incident(job_id: int, update: TriageUpdate, _: None = Depends(r
     if status != "UPDATE 1":
         raise HTTPException(status_code=404, detail="No incident for this job")
     return {"ok": True}
+
+
+# ---------------- RELEASE (fix deployed -> retry quarantined jobs) ----------------
+
+class ReleaseRequest(BaseModel):
+    force: bool = Field(False, description="Release without running the regression test")
+
+
+class ReleaseResult(BaseModel):
+    deployed: bool = Field(..., description="The regression test passes on the deployed code")
+    output: str = ""
+
+
+async def _release(conn, job_id: int, note: str) -> list[int]:
+    """Re-queue every job held for this incident's bug: the job, byte-identical copies, and
+    other jobs quarantined with the same stack signature. Runs inside a transaction."""
+    rows = await conn.fetch(
+        """
+        UPDATE incidents SET resolution = 'released', resolution_note = $2, resolved_at = NOW(), updated_at = NOW()
+        WHERE resolution <> 'released' AND (
+            job_id = $1 OR duplicate_of = $1
+            OR (signature LIKE '%@%:%' AND signature = (SELECT signature FROM incidents WHERE job_id = $1))
+        )
+        RETURNING job_id
+        """,
+        job_id, note,
+    )
+    ids = [r["job_id"] for r in rows]
+    await conn.execute(
+        """
+        UPDATE jobs SET status = 'pending', pool = 'main', worker_id = NULL, poison_p = 0,
+            released_at = NOW(), verdict_reason = $2
+        WHERE id = ANY($1::int[]) AND status = 'quarantined'
+        """,
+        ids, f"released: {note}",
+    )
+    return ids
+
+
+@app.post("/incidents/{job_id}/release")
+async def request_release(job_id: int, req: ReleaseRequest | None = None, _: None = Depends(require_admin_key)):
+    """Ask to retry the jobs quarantined for this bug.
+
+    Normally the triage service first runs the incident's regression test
+    against the deployed code and only releases if it now passes. force=true
+    skips the check (e.g. an incident with no test).
+    """
+    req = req or ReleaseRequest()
+    conn = await get_conn()
+    released = []
+    try:
+        async with conn.transaction():
+            inc = await conn.fetchrow("SELECT resolution, regression_test FROM incidents WHERE job_id = $1 FOR UPDATE",
+                                      job_id)
+            if not inc:
+                raise HTTPException(status_code=404, detail="No incident for this job")
+            if inc["resolution"] == "released":
+                raise HTTPException(status_code=409, detail="Already released")
+            if req.force:
+                released = await _release(conn, job_id, "forced by an operator without verification")
+            elif not inc["regression_test"]:
+                raise HTTPException(status_code=409, detail="No regression test to verify the fix; use force")
+            else:
+                await conn.execute(
+                    "UPDATE incidents SET resolution = 'release_requested', resolution_note = NULL, "
+                    "updated_at = NOW() WHERE job_id = $1", job_id)
+    finally:
+        await release_conn(conn)
+    for released_id in released:
+        await _enqueue(released_id, "main")
+    return {"resolution": "released" if req.force else "release_requested", "released_jobs": released}
+
+
+@app.post("/triage/release/claim")
+async def claim_release(_: None = Depends(require_worker_key)):
+    """Lease one release request whose regression test needs running against the deployed code."""
+    conn = await get_conn()
+    try:
+        row = await conn.fetchrow(
+            """
+            UPDATE incidents SET resolution = 'verifying', updated_at = NOW()
+            WHERE job_id = (
+                SELECT job_id FROM incidents
+                WHERE resolution = 'release_requested'
+                   OR (resolution = 'verifying' AND updated_at < NOW() - make_interval(secs => $1))
+                ORDER BY updated_at FOR UPDATE SKIP LOCKED LIMIT 1
+            )
+            RETURNING job_id, handler, signature, regression_test
+            """,
+            TRIAGE_LEASE_S,
+        )
+    finally:
+        await release_conn(conn)
+    return dict(row) if row else {}
+
+
+@app.post("/triage/{job_id}/release-result")
+async def release_result(job_id: int, result: ReleaseResult, _: None = Depends(require_worker_key)):
+    conn = await get_conn()
+    released = []
+    try:
+        async with conn.transaction():
+            state = await conn.fetchval("SELECT resolution FROM incidents WHERE job_id = $1 FOR UPDATE", job_id)
+            if state != "verifying":
+                raise HTTPException(status_code=409, detail=f"Incident is {state}, not verifying")
+            if result.deployed:
+                released = await _release(conn, job_id, "regression test passes on the deployed code")
+            else:
+                await conn.execute(
+                    "UPDATE incidents SET resolution = 'fix_not_deployed', resolution_note = $2, updated_at = NOW() "
+                    "WHERE job_id = $1", job_id, result.output[-2000:])
+    finally:
+        await release_conn(conn)
+    for released_id in released:
+        await _enqueue(released_id, "main")
+    return {"released_jobs": released}
 
 
 # ---------------- SSE ----------------
@@ -1089,7 +1258,25 @@ async def _blast_radius(conn) -> dict:
         "poison_jobs": row["poison_jobs"],
         "fleet_crashes_per_poison_job": round(float(row["per_job"]), 2),
         "retry_only_fleet_crashes_per_poison_job": ATTRIBUTION.max_attempts,
+        **await _canary_health(conn),
     }
+
+
+async def _canary_health(conn) -> dict:
+    """Suspects only ever run on the canary pool, so a backlog with no live canary worker is an outage."""
+    row = await conn.fetchrow(
+        """
+        SELECT
+            (SELECT COUNT(*) FROM jobs WHERE pool = 'canary' AND status = 'pending') AS pending,
+            (SELECT COUNT(*) FROM workers WHERE pool = 'canary' AND status = 'running'
+                AND last_heartbeat > NOW() - make_interval(secs => $1)) AS alive
+        """,
+        WORKER_STALE_S,
+    )
+    canary_backlog.set(row["pending"])
+    canary_workers.set(row["alive"])
+    return {"canary_pending": row["pending"], "canary_workers_alive": row["alive"],
+            "canary_starved": row["pending"] > 0 and row["alive"] == 0}
 
 
 @app.get("/stats")
