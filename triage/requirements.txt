@@ -1,0 +1,5 @@
+anthropic>=1.2.0
+requests
+psutil
+python-dotenv
+pytest

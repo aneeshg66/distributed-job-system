@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import axios from "axios";
 import "./App.css";
+import Incidents from "./Incidents";
+
+const HANDLERS = ["logs.parse", "archive.scan", "telemetry.decode", "images.thumbnail"];
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000";
 const API_KEY = import.meta.env.VITE_API_KEY || "";
@@ -11,7 +14,8 @@ const api = axios.create({
 
 export default function App() {
   const [jobs, setJobs] = useState([]);
-  const [steps, setSteps] = useState("");
+  const [handler, setHandler] = useState(HANDLERS[0]);
+  const [file, setFile] = useState(null);
   const [stats, setStats] = useState(null);
   const [message, setMessage] = useState(null);
   const [workers, setWorkers] = useState([]);
@@ -145,14 +149,20 @@ export default function App() {
   };
 
   const createJob = async () => {
-    if (!steps) return;
+    if (!file) return;
     try {
-      await api.post("/jobs", {
-        total_steps: Number(steps),
-      });
-      setSteps("");
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      let binary = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      }
+      const res = await api.post("/jobs", { handler, payload_b64: btoa(binary) });
       loadJobs();
-      showMessage("Job created");
+      showMessage(
+        res.data.status === "quarantined"
+          ? `Job ${res.data.job_id} blocked: identical file already quarantined`
+          : `Job ${res.data.job_id} submitted`
+      );
     } catch (err) {
       console.error("Failed to create job:", err);
       showMessage("Failed to create job. Is the backend running?", "error");
@@ -176,18 +186,8 @@ export default function App() {
         try {
           const data = JSON.parse(event.data);
           if (data.error) return;
-          setStats((prev) => ({
-            ...prev,
-            total_jobs: data.stats.total_jobs,
-            pending_jobs: data.stats.pending_jobs,
-            running_jobs: data.stats.running_jobs,
-            completed_jobs: data.stats.completed_jobs,
-            total_workers: data.stats.total_workers,
-            system_paused: data.stats.system_paused,
-            overall_pct: data.stats.overall_pct,
-          }));
+          setStats((prev) => ({ ...prev, ...data.stats }));
           setJobs(data.jobs || []);
-          setWorkers(data.workers || []);
         } catch (err) {
           console.error("SSE parse error:", err);
         }
@@ -240,13 +240,13 @@ export default function App() {
 
         <div className="controls">
           <div className="job-controls">
-            <input
-              type="number"
-              placeholder="Total steps"
-              value={steps}
-              onChange={(e) => setSteps(e.target.value)}
-            />
-            <button onClick={createJob}>Create Job</button>
+            <select value={handler} onChange={(e) => setHandler(e.target.value)}>
+              {HANDLERS.map((h) => (
+                <option key={h} value={h}>{h}</option>
+              ))}
+            </select>
+            <input type="file" onChange={(e) => setFile(e.target.files[0] || null)} />
+            <button onClick={createJob} disabled={!file}>Submit File</button>
             <button onClick={clearJobs}>Clear Jobs</button>
           </div>
 
@@ -275,7 +275,9 @@ export default function App() {
             <strong>Total Jobs:</strong> {stats ? stats.total_jobs : "-"} &nbsp;
             <strong>Workers:</strong> {stats ? stats.total_workers : "-"} &nbsp;
             <strong>Queue:</strong> {stats ? stats.pending_jobs : "-"} &nbsp;
-            <strong>Throughput:</strong> {throughput} jobs/min
+            <strong>Throughput:</strong> {throughput} jobs/min &nbsp;
+            <strong>Quarantined:</strong> {stats ? stats.quarantined_jobs : "-"} &nbsp;
+            <strong>Failed:</strong> {stats ? stats.failed_jobs : "-"}
             {stats?.system_paused && (
               <span className="paused-badge">PAUSED</span>
             )}
@@ -292,6 +294,30 @@ export default function App() {
           </div>
         </div>
 
+        {stats?.canary_starved && (
+          <div className="status-line status-error">
+            {stats.canary_pending} suspect job(s) are waiting for the canary pool, but no canary worker is alive.
+            Start one: docker compose up -d worker-canary
+          </div>
+        )}
+
+        <div className="blast-radius">
+          <div className="metric">
+            <span className="metric-value">{stats?.poison_jobs ? stats.fleet_crashes_per_poison_job : "-"}</span>
+            <span className="metric-label">fleet crashes per poison job</span>
+          </div>
+          <div className="metric muted">
+            <span className="metric-value">{stats ? stats.retry_only_fleet_crashes_per_poison_job : "-"}</span>
+            <span className="metric-label">with a plain retry counter</span>
+          </div>
+          <div className="metric">
+            <span className="metric-value">{stats ? stats.poison_jobs ?? 0 : "-"}</span>
+            <span className="metric-label">poison jobs caught</span>
+          </div>
+        </div>
+
+        <Incidents api={api} />
+
         <div className="workers-summary">
           <div><strong>Active:</strong> {workerCounts.active}</div>
           <div><strong>Idle:</strong> {workerCounts.idle}</div>
@@ -302,6 +328,8 @@ export default function App() {
           <thead>
             <tr>
               <th>Worker ID</th>
+              <th>Host</th>
+              <th>Pool</th>
               <th>State</th>
               <th>Current Job</th>
               <th>Last Heartbeat</th>
@@ -310,12 +338,14 @@ export default function App() {
           <tbody>
             {workers.length === 0 && (
               <tr>
-                <td colSpan={4} className="center">No workers</td>
+                <td colSpan={6} className="center">No workers</td>
               </tr>
             )}
             {workers.map((w) => (
               <tr key={w.id}>
                 <td className="center">{w.id}</td>
+                <td className="center">{w.host}</td>
+                <td className="center">{w.pool}</td>
                 <td className={`center state-${w.state}`}>{w.state}</td>
                 <td className="center">{w.current_job_id ?? "-"}</td>
                 <td className="center">{formatHeartbeat(w.last_heartbeat)}</td>
@@ -328,39 +358,26 @@ export default function App() {
           <thead>
             <tr>
               <th>Job ID</th>
+              <th>Handler</th>
               <th>Status</th>
+              <th>Pool</th>
               <th>Worker</th>
-              <th>Total Steps</th>
-              <th>Progress</th>
+              <th>Attempts</th>
+              <th>P(poison)</th>
             </tr>
           </thead>
           <tbody>
-            {jobs.map((j) => {
-              const pct =
-                j.total_steps > 0
-                  ? Math.floor((j.step / j.total_steps) * 100)
-                  : 0;
-
-              return (
-                <tr key={j.id}>
-                  <td className="center">{j.id}</td>
-                  <td className={`center ${j.status}`}>{j.status}</td>
-                  <td className="center">{j.worker_id ?? "-"}</td>
-                  <td className="center">{j.total_steps}</td>
-                  <td>
-                    <div className="progress-cell">
-                      <div className="bar">
-                        <div
-                          className="bar-fill"
-                          style={{ width: `${pct}%` }}
-                        />
-                      </div>
-                      <span className="pct">{pct}%</span>
-                    </div>
-                  </td>
-                </tr>
-              );
-            })}
+            {[...jobs].sort((a, b) => b.id - a.id).slice(0, 200).map((j) => (
+              <tr key={j.id}>
+                <td className="center">{j.id}</td>
+                <td className="center">{j.handler ?? "-"}</td>
+                <td className={`center ${j.status}`}>{j.status}</td>
+                <td className="center">{j.pool}</td>
+                <td className="center">{j.worker_id ?? "-"}</td>
+                <td className="center">{j.attempts}</td>
+                <td className="center">{j.poison_p != null ? j.poison_p.toFixed(2) : "-"}</td>
+              </tr>
+            ))}
           </tbody>
         </table>
       </div>
