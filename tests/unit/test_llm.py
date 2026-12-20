@@ -114,7 +114,7 @@ def test_openai_message_conversion():
     out = to_openai_messages("sys", HISTORY)
     assert out[0] == {"role": "system", "content": "sys"}
     assert out[2]["tool_calls"][0]["function"] == {"name": "run_in_sandbox", "arguments": '{"hypothesis": "h"}'}
-    assert out[2]["content"] is None
+    assert out[2]["content"] == ""  # never null: some OpenRouter backends reject it
     assert out[3] == {"role": "tool", "tool_call_id": "call_1", "content": "timeout"}
 
 
@@ -319,3 +319,73 @@ def test_exhausted_daily_quota_backs_off_for_an_hour():
     with pytest.raises(ProviderError) as e:
         p.complete("s", HISTORY, TOOLS, 100)
     assert e.value.cooldown_s == 3600 and "daily quota" in str(e.value)
+
+
+def test_openrouter_only_uses_free_models_unless_allowed():
+    env = {"TRIAGE_PROVIDERS": "openrouter", "OPENROUTER_API_KEY": "k"}
+    assert from_env(env).providers[0].model.endswith(":free")
+    assert from_env({**env, "OPENROUTER_MODEL": "z-ai/glm-5.3"}) is None
+    assert from_env({**env, "OPENROUTER_MODEL": "nvidia/nemotron-3-ultra-550b-a55b:free"}) is not None
+    assert from_env({**env, "OPENROUTER_MODEL": "z-ai/glm-5.3", "OPENROUTER_ALLOW_PAID": "1"}) is not None
+
+
+def test_openrouter_falls_back_through_free_models_only():
+    env = {"TRIAGE_PROVIDERS": "openrouter", "OPENROUTER_API_KEY": "k"}
+    p = from_env(env).providers[0]
+    assert p.fallback_models and all(m.endswith(":free") for m in [p.model, *p.fallback_models])
+    sent = []
+    p._post = lambda url, json, headers, timeout: sent.append(json) or type(
+        "R", (), {"ok": True, "status_code": 200, "headers": {},
+                  "json": lambda self: {"choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}]}})()
+    p.complete("sys", [{"role": "user", "content": "x"}], [], 100)
+    assert sent[0]["models"] == [p.model, *p.fallback_models]
+    assert from_env({**env, "OPENROUTER_MODEL": "a/b:free,c/d"}) is None  # one paid model in the list
+
+
+def test_post_with_deadline_stops_a_reply_kept_alive_with_whitespace():
+    # OpenRouter keeps a queued request open by trickling whitespace; a plain timeout never fires.
+    import threading
+    import time as time_mod
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    import pytest
+    import requests as requests_mod
+
+    from triage.llm import post_with_deadline
+
+    class Trickle(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            try:
+                for _ in range(40):
+                    self.wfile.write(b" ")
+                    self.wfile.flush()
+                    time_mod.sleep(0.1)
+            except OSError:
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Trickle)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        start = time_mod.monotonic()
+        with pytest.raises(requests_mod.Timeout):
+            post_with_deadline(f"http://127.0.0.1:{server.server_port}/", json={}, headers={}, timeout=1)
+        assert time_mod.monotonic() - start < 2.5
+    finally:
+        server.shutdown()
+
+
+def test_nvidia_turns_reasoning_off():
+    # With reasoning on, live agent turns spent the whole reply budget thinking and never called a tool.
+    p = from_env({"TRIAGE_PROVIDERS": "nvidia", "NVIDIA_API_KEY": "k"}).providers[0]
+    sent = []
+    p._post = lambda url, json, headers, timeout: sent.append(json) or type(
+        "R", (), {"ok": True, "status_code": 200, "headers": {},
+                  "json": lambda self: {"choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}]}})()
+    p.complete("sys", [{"role": "user", "content": "x"}], [], 100)
+    assert sent[0]["chat_template_kwargs"] == {"enable_thinking": False}

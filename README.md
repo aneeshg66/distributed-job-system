@@ -1,6 +1,6 @@
 # Query-of-Death Defense for a Distributed Job Queue
 
-A distributed job system that notices when an *input* is what keeps crashing its workers, contains it before it takes down the fleet, shrinks it to a minimal reproduction, and hands it to an LLM agent that explains the bug and writes a regression test it has to prove fails. The agent runs on free LLM tiers and rotates between providers when one is rate limited.
+A distributed job system that notices when an *input* is what keeps crashing its workers, contains it before it takes down the fleet, shrinks it to a minimal reproduction, and hands it to an LLM agent that explains the bug, writes a regression test it has to prove fails, and writes a code fix that is checked on a copy of the code before anyone sees it. The agent runs on free LLM tiers and rotates between providers when one is rate limited.
 
 ## The problem
 
@@ -26,7 +26,7 @@ flowchart LR
     Q --> T[triage service]
     T -- ddmin in sandbox --> T
     T -- evidence + minimized input --> A[LLM agent]
-    A <-- rotates on 429 / outage --> P[Groq / Cerebras / Gemini / OpenRouter / Ollama / Claude]
+    A <-- rotates on 429 / outage --> P[Groq / Cerebras / Gemini / NVIDIA / OpenRouter / Ollama / Claude]
     A -- report + verified test --> Q
 ```
 
@@ -42,13 +42,16 @@ flowchart LR
    - a different file that crashes with an already-convicted stack signature is quarantined on its first crash.
 5. **Triage happens off the hot path** ([triage/](triage/)):
    - **Minimization:** the input is shrunk with Zeller's **ddmin**, working over the handler's own units (log lines, zip members, telemetry records) so every candidate stays a well-formed file, then over bytes. A candidate only counts if the sandbox reports the *same kind and signature*.
-   - **The agent:** an LLM agent then reads the evidence and the handler source, tests hypotheses in the same sandbox, and submits a root cause, a fix and a pytest regression test.
-   - **Verification:** the test is executed and **must fail on the current code with the incident's signature**, otherwise it goes back to the agent with the pytest output.
+   - **The agent:** an LLM agent then reads the evidence and the handler source, tests hypotheses in the same sandbox, and submits a root cause, a pytest regression test, and the fix as exact edits to the handler code.
+   - **Verification:** nothing the agent writes is trusted. Anything that fails a check goes back to it with the output, and it revises.
+     - The test is executed and **must fail on the current code with the incident's signature**.
+     - The patch is applied to a **scratch copy of the code**. There the same test must **pass**, and the handler's normal sample inputs must give **exactly the same results** as the current code, so the fix can't "work" by deleting behaviour.
+     - A fix that passes is shown in the dashboard as a diff marked *fix verified*, ready for review and `git apply`. Nothing is applied to the running system automatically; the release loop checks again once a fix is deployed.
 
 ### The agent runs on free models and rotates between them
 
 [triage/llm.py](triage/llm.py) puts any number of providers behind one interface:
-- **Free cloud tiers** that speak the OpenAI chat format: Groq, Cerebras, Gemini, OpenRouter.
+- **Free cloud tiers** that speak the OpenAI chat format: Groq, Cerebras, Gemini, NVIDIA NIM, OpenRouter (free `:free` models only; a paid model is refused unless `OPENROUTER_ALLOW_PAID=1`, and a comma-separated list is tried in order).
 - **A local Ollama model.**
 - **Claude**, through the Anthropic SDK.
 
@@ -59,15 +62,18 @@ The agent stores its conversation in a neutral format, so **any provider can tak
 - **Bad key:** that provider is disabled for good.
 - **Everyone cooling down:** it waits for the earliest one to come back, up to a limit.
 
-Making providers interchangeable mid-conversation took two provider-specific fixes, both found in live runs:
+Making providers interchangeable mid-conversation took several provider-specific fixes, all found in live runs:
 - **Groq's free tier counts input plus the *requested* reply length against an 8,000 tokens/minute limit, and a single request may not exceed it.** Requests to Groq are therefore trimmed: old tool results and arguments are clipped, while the opening evidence and latest exchange stay whole and every tool call keeps its result. Its reply length is also capped.
 - **Gemini 3 requires a thought signature on the first tool call of each step.** Gemini's own signatures are echoed back verbatim. Calls made by another provider get the placeholder Google documents for that case, and the field is never sent to other providers.
+- **NVIDIA's Nemotron spent its whole 4,096-token reply on reasoning** in 4 of 4 runs, so its thinking mode is switched off.
+- **OpenRouter can keep a stalled request open by sending whitespace**, which resets an ordinary read timeout forever. Every request therefore has an overall deadline.
+- **Models can't retype a 1 MB input into a tool call.** For large inputs the agent can re-run the minimized input by reference, or build an input with a short Python snippet (run in an isolated subprocess with a time and size limit). Its regression tests build large inputs in code the same way.
 
 **When every provider is out of quota**, the incident isn't closed. It goes back to *pending* with a retry time (`TRIAGE_DEFER_S`, default 1 hour), and the next attempt reuses the saved minimization. A 429 that reports an exhausted daily quota cools that provider down for an hour instead of being retried every minute. A day of live testing used up both Groq's and Gemini's free daily quotas, which is how this path was found and verified.
 
 Free models are weaker and less predictable than paid ones. That's acceptable here because their output is never trusted: invalid tool arguments, incomplete reports and tests that don't reproduce the crash all go back to the model as errors.
 
-The LLM is deliberately kept out of every decision that runs while workers are crashing. Detection, containment and minimization are deterministic and run in milliseconds to seconds. The agent explains; it never schedules.
+The LLM is deliberately kept out of every decision that runs while workers are crashing. Detection, containment and minimization are deterministic and run in milliseconds to seconds. The agent explains and proposes a verified fix; it never schedules, and it never changes running code.
 
 ## Results (end-to-end run, `python demo.py --good 120 --copies 2`)
 
@@ -97,6 +103,21 @@ Minimization, inside Docker:
 | Log parser (ReDoS) | nested quantifier `([a-zA-Z0-9_]+\.?)+` backtracks exponentially on long tokens without `@` | verified | 1 | Groq 1 |
 
 "Verified" means the agent's pytest file was executed and failed with an assertion message containing the incident's exact crash signature. An earlier version of the verifier only searched pytest's console output. A model got a false "verified" by writing the signature in a *comment*, which pytest echoes on failure, while its test actually called a non-existent handler. The verifier now reads only the assertion message from pytest's JUnit report, and its rejection lists the valid handler names so the model can correct itself.
+
+### Live agent run with code fixes (free tiers: Groq, Gemini, NVIDIA, OpenRouter)
+
+Each fix below was applied to a copy of the code, where the agent's test passed and normal sample files gave identical results.
+
+| Incident | Fix the agent wrote | Test | Fix | Provider calls |
+|---|---|---|---|---|
+| Telemetry (SIGSEGV) | skip blob records whose offset + size falls outside the file | verified | verified | Gemini 6, OpenRouter 4 |
+| Pillow image bomb (OOM) | lower `Image.MAX_IMAGE_PIXELS` and turn `DecompressionBombError` into a clean error | verified | verified | NVIDIA 12 |
+| Zip bomb (OOM) | stream each member with `zf.open` in 64 KB chunks | verified | verified | NVIDIA 6 |
+| Log parser (ReDoS) | atomic group `(?>[a-zA-Z0-9_]+\.?)+` so the regex can't backtrack | verified | verified | Groq 1, NVIDIA 12 |
+
+The ReDoS test was rejected twice before this. The minimizer shrinks a hang until it *just* exceeds the 3 s triage limit, but the agent's tests used a 5 s limit, so the minimized input finished in time and the test passed on buggy code. The verifier was right to reject it. The brief now gives the agent the real sandbox limits and tells it to enlarge a hang trigger.
+
+Before any model ran, the fix checker was tested on hand-written ReDoS patches: it accepted the real fix and rejected a fix that changed normal results, a change that didn't fix the crash, and an edit whose text wasn't in the file.
 
 ## Benchmark: attribution vs retry counters
 
@@ -173,6 +194,7 @@ The handlers in [handlers/](handlers/) are realistic file processors. Three have
 - **Fail-safe direction.** When the rules are unsure, they retry or send the job to the canary, never quarantine. The attempt limit is a backstop that quarantines anyway, so a stubborn job can't cycle forever.
 - **The agent's output is checked, not trusted:**
   - the regression test must fail with the exact signature;
+  - its patch may only edit handler modules (not `samples.py`, which defines the normal inputs it is compared against). It is checked in a scratch copy: the test must pass and normal results must be identical. It is shown for review, never applied automatically;
   - source reads are confined to `handlers/` and `common/`;
   - sandbox runs are capped;
   - payload bytes are labelled as data in the system prompt;
@@ -214,7 +236,7 @@ docker exec djs-postgres psql -U postgres -c "CREATE DATABASE job_system_test"
 pytest tests/integration           # manager against real Postgres + Redis
 ```
 
-- **Unit tests** cover the attribution math, ddmin (including intermittent crashes), real sandboxed crashes in both spawn and fork mode (including a genuine SIGSEGV and the Pillow memory blow-up), the provider router, the agent loop against a scripted model, and a small run of the benchmark.
+- **Unit tests** cover the attribution math, ddmin (including intermittent crashes), real sandboxed crashes in both spawn and fork mode (including a genuine SIGSEGV and the Pillow memory blow-up), the provider router, the agent loop against a scripted model, the fix checker on real patches (one good, several bad), and a small run of the benchmark.
 - **Integration tests** drive the API as workers would: canary isolation, quarantine, known-signature and identical-payload blocking, host-burst handling, fencing, the reaper, the triage lease, canary starvation, and the full release lifecycle.
 - **CI** runs both suites against Postgres and Redis service containers.
 
@@ -228,7 +250,7 @@ manager/main.py                  FastAPI: queueing (Redis Streams + SKIP LOCKED)
 manager/attribution.py           the poison-vs-host model (pure, unit-tested)
 worker/worker.py                 supervisor: claims jobs, runs them in the sandbox, reports outcomes
 triage/minimizer.py              ddmin over handler units, then bytes
-triage/agent.py                  LLM agent: tools, loop, regression-test verification
+triage/agent.py                  LLM agent: tools, loop, regression-test and fix verification
 triage/llm.py                    provider adapters + router that rotates on rate limits/outages
 triage/service.py                claims incidents, minimizes, runs the agent
 react-frontend/                  dashboard

@@ -111,7 +111,8 @@ def to_openai_messages(system: str, messages: list[dict], thought_signatures: bo
         if m["role"] == "user":
             out.append({"role": "user", "content": m["content"]})
         elif m["role"] == "assistant":
-            msg = {"role": "assistant", "content": m.get("content") or None}
+            # "" rather than null: some OpenRouter backends reject null content on tool-call turns.
+            msg = {"role": "assistant", "content": m.get("content") or ""}
             if m.get("tool_calls"):
                 msg["tool_calls"] = [_openai_tool_call(tc, thought_signatures, i == 0)
                                      for i, tc in enumerate(m["tool_calls"])]
@@ -189,11 +190,38 @@ def fit_to_budget(system: str, messages: list[dict], tools: list[dict], budget: 
     return out
 
 
+def post_with_deadline(url: str, json: dict, headers: dict, timeout: float) -> requests.Response:
+    """requests.post with a limit on the whole request, not just on each silent gap.
+
+    requests' timeout only fires after that long without a byte, and OpenRouter
+    sends keep-alive whitespace while a busy free model queues, so a plain post
+    can hang for many minutes.
+    """
+    deadline = time.monotonic() + timeout
+    res = requests.post(url, json=json, headers=headers, timeout=timeout, stream=True)
+    chunks = []
+    try:
+        # read1 returns whatever has arrived instead of waiting for a full buffer,
+        # so the deadline is checked as each keep-alive byte comes in.
+        while chunk := res.raw.read1(65536, decode_content=True):
+            chunks.append(chunk)
+            if time.monotonic() > deadline:
+                raise requests.Timeout(f"no complete reply within {timeout:.0f}s")
+    finally:
+        res.close()
+    res._content = b"".join(chunks)
+    return res
+
+
 class OpenAICompatible:
     def __init__(self, name: str, base_url: str, model: str, api_key: str = "", timeout_s: float = 120,
-                 headers: dict | None = None, post=requests.post, max_tokens_cap: int | None = None,
-                 max_input_tokens: int | None = None, thought_signatures: bool = False):
+                 headers: dict | None = None, post=post_with_deadline, max_tokens_cap: int | None = None,
+                 max_input_tokens: int | None = None, thought_signatures: bool = False,
+                 fallback_models: list[str] | None = None, extra_body: dict | None = None):
         self.name, self.model = name, model
+        self.extra_body = extra_body or {}
+        # OpenRouter tries these in order when the first is busy (its `models` field).
+        self.fallback_models = fallback_models or []
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.timeout_s = timeout_s
         self.max_tokens_cap = max_tokens_cap
@@ -210,6 +238,9 @@ class OpenAICompatible:
         body = {"model": self.model, "messages": to_openai_messages(system, messages, self.thought_signatures),
                 "tools": to_openai_tools(tools), "tool_choice": "auto",
                 "max_tokens": min(max_tokens, self.max_tokens_cap or max_tokens)}
+        if self.fallback_models:
+            body["models"] = [self.model, *self.fallback_models]
+        body.update(self.extra_body)
         try:
             res = self._post(self.url, json=body, headers=self.headers, timeout=self.timeout_s)
         except requests.RequestException as e:
@@ -371,9 +402,30 @@ OPENAI_COMPATIBLE = {
     "groq": ("GROQ_API_KEY", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b", 5000, 2500),
     "cerebras": ("CEREBRAS_API_KEY", "https://api.cerebras.ai/v1", "gpt-oss-120b", 6000, 2000),
     "gemini": ("GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.6-flash", 0, 0),
-    "openrouter": ("OPENROUTER_API_KEY", "https://openrouter.ai/api/v1", "openrouter/free", 0, 0),
+    # Free with an NVIDIA account (build.nvidia.com). Picked by a live agent-turn test: valid tool
+    # calls in ~30s; kimi-k3.1-pro and glm-5.3-flash timed out, nemotron-3-ultra returned 400.
+    # With its default reasoning on, 4 of 4 live agent turns spent the whole 4,096-token reply
+    # thinking and never called a tool; with thinking off (_EXTRA_BODY) 4 of 4 called one in ~1s.
+    "nvidia": ("NVIDIA_API_KEY", "https://integrate.api.nvidia.com/v1", "nvidia/nemotron-3.5-super-vl-120b-a12b", 0, 4096),
+    # Not free any more for new accounts: without prepaid credits every call is a 402, which
+    # disables it for the run. Kept for accounts that have credits.
+    "mistral": ("MISTRAL_API_KEY", "https://api.mistral.ai/v1", "mistral-medium-latest", 0, 0),
+    # Comma-separated: free models share crowded pools, so OpenRouter falls back down the list.
+    "openrouter": ("OPENROUTER_API_KEY", "https://openrouter.ai/api/v1",
+                   "nvidia/nemotron-3.5-super-vl:free,nvidia/nemotron-3.5-lightning:free,z-ai/glm-5.3:free", 0, 0),
 }
-DEFAULT_ORDER = "groq,cerebras,gemini,openrouter,anthropic,ollama"
+
+
+def _paid_openrouter_model(models: str, env) -> bool:
+    """OpenRouter bills per token unless the model id ends in :free. Refuse the rest unless explicitly allowed."""
+    paid = any(not m.strip().endswith(":free") for m in models.split(","))
+    return paid and env.get("OPENROUTER_ALLOW_PAID", "0").lower() not in ("1", "true", "yes")
+
+
+# Provider-specific request fields.
+_EXTRA_BODY = {"nvidia": {"chat_template_kwargs": {"enable_thinking": False}}}
+
+DEFAULT_ORDER = "groq,cerebras,gemini,nvidia,openrouter,mistral,anthropic,ollama"
 
 
 def from_env(env=os.environ) -> Router | None:
@@ -383,11 +435,18 @@ def from_env(env=os.environ) -> Router | None:
         model_override = env.get(f"{name.upper()}_MODEL")
         if name in OPENAI_COMPATIBLE:
             key_var, base_url, model, budget, reply_cap = OPENAI_COMPATIBLE[name]
+            if name == "openrouter" and env.get(key_var) and _paid_openrouter_model(model_override or model, env):
+                log.warning("openrouter skipped: %r is not a :free model (set OPENROUTER_ALLOW_PAID=1 to allow it)",
+                            model_override or model)
+                continue
             if env.get(key_var):
                 budget = int(env.get(f"{name.upper()}_MAX_INPUT_TOKENS", budget))
                 reply_cap = int(env.get(f"{name.upper()}_MAX_TOKENS", reply_cap))
+                first, *fallbacks = [m.strip() for m in (model_override or model).split(",") if m.strip()]
                 providers.append(OpenAICompatible(name, env.get(f"{name.upper()}_BASE_URL", base_url),
-                                                  model_override or model, env[key_var],
+                                                  first, env[key_var], fallback_models=fallbacks,
+                                                  timeout_s=float(env.get(f"{name.upper()}_TIMEOUT_S", "120")),
+                                                  extra_body=_EXTRA_BODY.get(name),
                                                   max_input_tokens=budget or None, max_tokens_cap=reply_cap or None,
                                                   thought_signatures=name == "gemini"))
         elif name == "ollama":

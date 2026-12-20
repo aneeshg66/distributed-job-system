@@ -4,7 +4,8 @@ For each incident it claims from the manager:
     1. re-runs the original input in the sandbox to confirm the crash,
     2. minimizes the input (ddmin over the handler's units, then bytes),
     3. hands evidence + minimized input to the LLM agent (any configured provider),
-    4. stores the report and whether the agent's regression test was verified.
+    4. stores the report, and whether the agent's regression test and its patch
+       (applied to a scratch copy of the code) were verified.
 
 It also handles release requests: it runs the incident's regression test
 against the code deployed in this container, and the manager re-queues the
@@ -107,7 +108,8 @@ def _investigate(incident: dict, agent: TriageAgent):
                        "provider_calls": outcome.provider_calls, "notes": outcome.transcript_notes}
     _post(job_id, triage_status="done", report=report, regression_test=outcome.regression_test,
           test_verified=outcome.test_verified)
-    log.info("job %s triaged: %s (test verified: %s)", job_id, report.get("summary"), outcome.test_verified)
+    log.info("job %s triaged: %s (test verified: %s, fix verified: %s)", job_id, report.get("summary"),
+             outcome.test_verified, outcome.fix_verified)
 
 
 def verify_release(request: dict):

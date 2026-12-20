@@ -132,7 +132,23 @@ function IncidentDetail({ api, jobId }) {
           </h4>
           <p><strong>{report.summary}</strong></p>
           {report.root_cause && <p>{report.root_cause}</p>}
-          {report.fix && <pre className="mono payload">{report.fix}</pre>}
+          {report.fix && <p>{report.fix}</p>}
+          {report.patch_diff && (
+            <>
+              <h4>
+                Proposed fix{" "}
+                <span className={`badge ${report.fix_verified ? "ok" : "warn"}`}>
+                  {report.fix_verified ? "fix verified" : "fix not verified"}
+                </span>
+              </h4>
+              <p className="muted">
+                {report.fix_verified
+                  ? "Checked on a copy of the code: the regression test passes and normal inputs give the same results. Review it, then apply it with git apply."
+                  : "This patch failed the checks; treat it as a starting point."}
+              </p>
+              <pre className="mono payload">{report.patch_diff}</pre>
+            </>
+          )}
           {detail.regression_test && (
             <details>
               <summary>Regression test</summary>
